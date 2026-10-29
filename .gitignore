@@ -11,3 +11,4 @@ core.*
 /packaging/aur/*.pkg.tar.*
 /packaging/aur/*.tar.gz
 /packaging/aur/*.zip
+__pycache__/

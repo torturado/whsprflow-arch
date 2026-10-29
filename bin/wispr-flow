@@ -4,33 +4,32 @@ set -uo pipefail
 
 # WISPR_FLOW_ARCH_WRAPPER=1
 user_root="${WISPR_FLOW_INSTALL_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/whsprflow-arch/app}"
+# AUR package, then the system and user installs of install.sh.
 if [[ -n ${WISPR_FLOW_INSTALL_ROOT:-} ]]; then
 	install_root="$WISPR_FLOW_INSTALL_ROOT"
-	package_type='appimage'
-elif [[ -x /opt/wispr-flow-hyprland/usr/lib/wispr-flow/wispr-flow ]]; then
-	install_root='/opt/wispr-flow-hyprland'
-	package_type='system'
+elif [[ -x /opt/whsprflow-arch/usr/lib/wispr-flow/wispr-flow ]]; then
+	install_root='/opt/whsprflow-arch'
 elif [[ -x /opt/wispr-flow/usr/lib/wispr-flow/wispr-flow ]]; then
 	install_root='/opt/wispr-flow'
-	package_type='system'
 else
 	install_root="$user_root"
-	package_type='appimage'
 fi
 
 app_dir="$install_root/usr/lib/wispr-flow"
 electron_bin="$app_dir/wispr-flow"
-helper_bin="$app_dir/resources/Release/wispr-flow-linux-helper"
+helper_script="$app_dir/resources/linux-helper.cjs"
 configurer="$(dirname "$(readlink -f "$0")")/wispr-flow-configure"
-config_file="${XDG_CONFIG_HOME:-$HOME/.config}/Wispr Flow/config.json"
 
 if [[ ! -x $electron_bin ]]; then
 	printf 'ERROR: Wispr Flow no esta instalado en %s\n' "$install_root" >&2
 	exit 1
 fi
 
-# shellcheck source=/dev/null
-source "$app_dir/launcher-common.sh"
+log_file="${XDG_CACHE_HOME:-$HOME/.cache}/wispr-flow/launcher.log"
+
+log_message() {
+	printf '%s %s\n' "$(date -Is)" "$1" >> "$log_file"
+}
 
 exact_pids() {
 	local target proc pid exe
@@ -44,12 +43,22 @@ exact_pids() {
 	done
 }
 
+# The Linux helper runs the same Electron binary as Node, with its script as
+# the first argument; Chromium children carry --type=.
 main_electron_pids() {
 	local pid args
 	while read -r pid; do
 		[[ -n $pid && -r /proc/$pid/cmdline ]] || continue
 		args="$(tr '\0' ' ' < "/proc/$pid/cmdline")"
-		[[ $args == *'--type='* ]] || printf '%s\n' "$pid"
+		[[ $args == *'--type='* || $args == *"$helper_script"* ]] || printf '%s\n' "$pid"
+	done < <(exact_pids "$electron_bin")
+}
+
+helper_pids() {
+	local pid
+	while read -r pid; do
+		[[ -n $pid && -r /proc/$pid/cmdline ]] || continue
+		tr '\0' ' ' < "/proc/$pid/cmdline" | grep -qF -- "$helper_script" && printf '%s\n' "$pid"
 	done < <(exact_pids "$electron_bin")
 }
 
@@ -78,16 +87,6 @@ signal_exact() {
 	done < <(exact_pids "$target")
 }
 
-virtual_keyboard_present() {
-	local name_file name
-	for name_file in /sys/class/input/event*/device/name; do
-		[[ -r $name_file ]] || continue
-		read -r name < "$name_file"
-		[[ $name == 'Wispr Flow Linux Helper' ]] && return 0
-	done
-	return 1
-}
-
 stop_wispr() {
 	local label="${1:-Deteniendo Wispr Flow}"
 	printf '%s...\n' "$label"
@@ -98,25 +97,16 @@ stop_wispr() {
 	fi
 
 	# Only signal executables from this installation. No name-based pkill is used.
-	has_exact_process "$helper_bin" && signal_exact "$helper_bin" TERM
 	has_exact_process "$electron_bin" && signal_exact "$electron_bin" TERM
-	wait_for_exit "$helper_bin" 20 || true
 	wait_for_exit "$electron_bin" 20 || true
-
-	has_exact_process "$helper_bin" && signal_exact "$helper_bin" KILL
 	has_exact_process "$electron_bin" && signal_exact "$electron_bin" KILL
-	wait_for_exit "$helper_bin" 20 || true
 	wait_for_exit "$electron_bin" 20 || true
 
-	if has_exact_process "$helper_bin" || has_exact_process "$electron_bin"; then
+	if has_exact_process "$electron_bin"; then
 		printf 'ERROR: quedan procesos de esta instalacion de Wispr Flow.\n' >&2
 		return 1
 	fi
-	if virtual_keyboard_present; then
-		printf 'ERROR: el teclado virtual de Wispr sigue presente.\n' >&2
-		return 1
-	fi
-	printf 'Wispr Flow detenido; no quedan procesos ni teclado virtual Wispr.\n'
+	printf 'Wispr Flow detenido; no quedan procesos de esta instalacion.\n'
 }
 
 require_hyprland() {
@@ -260,6 +250,69 @@ hide_hub() {
 	printf 'Flow Hub oculto; Electron y el helper siguen activos.\n'
 }
 
+run_doctor() {
+	local rc=0 main_count helper_count tool
+	pass() { printf '[PASS] %s\n' "$*"; }
+	fail() { printf '[FAIL] %s\n' "$*"; rc=1; }
+
+	printf 'Wispr Flow %s, Electron %s\n' \
+		"$(< "$app_dir/app-version")" "$(< "$app_dir/version")"
+	for tool in resources/linux-helper.cjs resources/linux-helper-launcher \
+		resources/bin/linux-wayland-shortcuts resources/bin/linux-x11-input; do
+		if [[ -r $app_dir/$tool ]]; then
+			pass "Componente Linux presente: $tool"
+		else
+			fail "Falta el componente Linux: $tool"
+		fi
+	done
+
+	if [[ -n ${WAYLAND_DISPLAY:-} ]]; then
+		pass "Sesion Wayland: $WAYLAND_DISPLAY"
+		for tool in wtype wl-copy; do
+			if command -v "$tool" >/dev/null 2>&1; then
+				pass "$tool disponible para pegar"
+			else
+				fail "Falta $tool; el pegado en Wayland no funcionara"
+			fi
+		done
+		if gdbus introspect --session --dest org.freedesktop.portal.Desktop \
+				--object-path /org/freedesktop/portal/desktop 2>/dev/null \
+				| grep -q 'interface org.freedesktop.portal.GlobalShortcuts'; then
+			pass 'Portal GlobalShortcuts disponible'
+		else
+			fail 'Falta el portal GlobalShortcuts (xdg-desktop-portal-hyprland)'
+		fi
+	elif [[ -n ${DISPLAY:-} ]]; then
+		pass "Sesion X11: $DISPLAY"
+	else
+		fail 'No hay sesion grafica'
+	fi
+
+	if is_hyprland_session; then
+		if [[ $(hyprctl eval 'local _ = 1' 2>/dev/null) == ok* ]]; then
+			pass 'Hyprland acepta hyprctl eval (API Lua)'
+		else
+			fail 'Hyprland no acepta hyprctl eval; se necesita Hyprland >= 0.55'
+		fi
+	fi
+
+	if command -v xdg-mime >/dev/null 2>&1 \
+		&& [[ $(xdg-mime query default x-scheme-handler/wispr-flow 2>/dev/null) == wispr-flow.desktop ]]; then
+		pass 'Callback de login wispr-flow: registrado'
+	else
+		fail 'Callback de login wispr-flow: no registrado (ejecuta wispr-flow --setup)'
+	fi
+
+	main_count="$(main_electron_pids | wc -l | tr -d ' ')"
+	helper_count="$(helper_pids | wc -l | tr -d ' ')"
+	if ((main_count <= 1 && helper_count <= 1)); then
+		pass "Instancias: Electron principal=$main_count helper=$helper_count"
+	else
+		fail "Instancias duplicadas: Electron principal=$main_count helper=$helper_count"
+	fi
+	return "$rc"
+}
+
 is_hyprland_session() {
 	local desktop="${XDG_CURRENT_DESKTOP:-}"
 	[[ ${desktop,,} == *hyprland* \
@@ -271,12 +324,6 @@ setup_wispr() {
 		printf 'ERROR: ejecuta wispr-flow --setup como tu usuario de escritorio, no como root.\n' >&2
 		return 1
 	fi
-
-	local -a bootstrap_args=(bootstrap)
-	if is_hyprland_session; then
-		bootstrap_args+=(--hide-flow-bar)
-	fi
-	"$configurer" "${bootstrap_args[@]}" || return 1
 
 	if command -v xdg-mime >/dev/null 2>&1; then
 		xdg-mime default wispr-flow.desktop x-scheme-handler/wispr-flow || {
@@ -304,8 +351,8 @@ setup_wispr() {
 Configuracion inicial terminada.
 Siguientes pasos:
   1. Ejecuta: wispr-flow --doctor
-  2. Si falla el acceso a /dev/uinput o /dev/input, reinicia el equipo.
-  3. Inicia Wispr Flow, completa el login y prueba Ctrl+Shift para dictar.
+  2. Inicia Wispr Flow, completa el login y acepta los atajos globales.
+  3. Dicta con Ctrl+Alt+Espacio (alternar) o manteniendo Ctrl+Alt+D.
   4. Opcional en Hyprland/UWSM: wispr-flow --autostart on
 EOF
 }
@@ -316,29 +363,8 @@ case "${1:-}" in
 		setup_wispr
 		exit $?
 		;;
-	--fix-shortcut)
-		exec "$configurer" fix-shortcut
-		;;
-	--flow-bar)
-		[[ $# -eq 2 ]] || { printf 'Uso: wispr-flow --flow-bar on|off\n' >&2; exit 2; }
-		was_running=false
-		if has_exact_process "$electron_bin"; then
-			was_running=true
-			stop_wispr 'Reiniciando Wispr Flow para cambiar Flow Bar' || exit 1
-		fi
-		"$configurer" flow-bar "$2" || exit 1
-		if $was_running; then
-			setsid -f "$0" --background >/dev/null 2>&1
-			printf 'Wispr Flow reiniciado en segundo plano.\n'
-		fi
-		exit 0
-		;;
 	--stop)
 		stop_wispr 'Solicitando cierre limpio de Wispr Flow'
-		exit $?
-		;;
-	--reset-input)
-		stop_wispr 'Recuperando la entrada virtual de Wispr Flow'
 		exit $?
 		;;
 	--show)
@@ -363,7 +389,7 @@ case "${1:-}" in
 		;;
 	--status)
 		main_count="$(main_electron_pids | wc -l | tr -d ' ')"
-		helper_count="$(exact_pids "$helper_bin" | wc -l | tr -d ' ')"
+		helper_count="$(helper_pids | wc -l | tr -d ' ')"
 		printf 'Electron principal: %s\nHelper: %s\n' "$main_count" "$helper_count"
 		exit 0
 		;;
@@ -371,113 +397,37 @@ case "${1:-}" in
 		exec "${PAGER:-less}" "${XDG_CACHE_HOME:-$HOME/.cache}/wispr-flow/launcher.log"
 		;;
 	--doctor)
-		# User installs cannot carry a setuid sandbox, matching AppImage behavior.
-		[[ $package_type == appimage ]] && export APPIMAGE="$install_root/Wispr-Flow.AppImage"
-		rc=0
-		run_doctor "$helper_bin" "$electron_bin" || rc=$?
-		printf '\nIntegracion whsprflow-arch\n'
-		if command -v xdg-mime >/dev/null 2>&1 \
-			&& [[ $(xdg-mime query default x-scheme-handler/wispr-flow 2>/dev/null) == wispr-flow.desktop ]]; then
-			printf '[PASS] Callback de login wispr-flow: registrado\n'
-		else
-			printf '[FAIL] Callback de login wispr-flow: no registrado\n'
-			rc=1
-		fi
-		"$configurer" check || rc=1
-		main_count="$(main_electron_pids | wc -l | tr -d ' ')"
-		helper_count="$(exact_pids "$helper_bin" | wc -l | tr -d ' ')"
-		if ((main_count <= 1 && helper_count <= 1)); then
-			printf '[PASS] Instancias: Electron principal=%s helper=%s\n' "$main_count" "$helper_count"
-		else
-			printf '[FAIL] Instancias duplicadas: Electron principal=%s helper=%s\n' "$main_count" "$helper_count"
-			rc=1
-		fi
-		exit "$rc"
+		run_doctor
+		exit $?
 		;;
 esac
 
-setup_logging || exit 1
-setup_electron_env
-cleanup_stale_lock
-detect_display_backend
+mkdir -p "$(dirname "$log_file")" || exit 1
+# Coding tools and some desktops export these; both would change how
+# Electron starts.
+unset ELECTRON_RUN_AS_NODE ELECTRON_OZONE_PLATFORM_HINT
 
-force_xwayland=false
-backend="${WISPR_FLOW_BACKEND:-}"
-
-if [[ -z ${WISPR_FLOW_HIDE_STATUS_WINDOW+x} ]] \
-		&& [[ -f $config_file ]] \
-		&& command -v jq >/dev/null 2>&1 \
-		&& jq -e '.prefs.user.hideFlowBarPermanently == true' "$config_file" >/dev/null; then
-	export WISPR_FLOW_HIDE_STATUS_WINDOW=1
-fi
-# En Hyprland con Flow Bar oculta, el indicador de grabacion se muestra como
-# ventana transitoria durante el dictado y se desmapea en reposo. En Wayland
-# nativo rinde correctamente (XWayland bajo Hyprland >= 0.55 lo pintaba
-# invisible y dejaba una superficie que capturaba clics) y escala con el
-# monitor. WISPR_FLOW_TRANSIENT_STATUS_WINDOW=0 lo oculta por completo.
-if [[ ${WISPR_FLOW_HIDE_STATUS_WINDOW:-0} == 1 ]] \
-		&& [[ ${XDG_CURRENT_DESKTOP,,} == *hyprland* ]] \
-		&& [[ -z ${WISPR_FLOW_TRANSIENT_STATUS_WINDOW+x} ]]; then
-	export WISPR_FLOW_TRANSIENT_STATUS_WINDOW=1
-fi
-if [[ ${WISPR_FLOW_HIDE_STATUS_WINDOW:-0} != 1 ]] \
-		&& [[ -z ${WISPR_FLOW_COMPACT_STATUS_WINDOW+x} ]]; then
-	export WISPR_FLOW_COMPACT_STATUS_WINDOW=1
-fi
-
-if [[ ${WISPR_FLOW_XWAYLAND:-0} == 1 ]]; then
-	backend='x11'
-elif [[ ${WISPR_FLOW_NATIVE_WAYLAND:-0} == 1 ]]; then
-	backend='wayland'
-elif [[ -z $backend && ${WISPR_USE_WAYLAND:-0} == 1 ]]; then
-	backend='wayland'
-elif [[ -z $backend && -n ${WAYLAND_DISPLAY:-} \
-		&& ${XDG_CURRENT_DESKTOP,,} == *hyprland* ]]; then
-	# Flow Hub and the transient dictation indicator render correctly on
-	# native Wayland and scale with the monitor. Only a persistent Flow Bar
-	# needs XWayland: Electron 42 click-through works there alone.
-	if [[ ${WISPR_FLOW_HIDE_STATUS_WINDOW:-0} == 1 ]]; then
-		backend='wayland'
-	else
-		backend='x11'
-	fi
-fi
-
-case "$backend" in
-	'') ;;
-	auto) unset WISPR_USE_WAYLAND ;;
-	wayland) export WISPR_USE_WAYLAND=1 ;;
-	x11|xwayland)
-		unset WISPR_USE_WAYLAND
-		force_xwayland=true
+case "${WISPR_FLOW_BACKEND:-auto}" in
+	auto)
+		if [[ -n ${WAYLAND_DISPLAY:-} ]]; then
+			backend=wayland
+		elif [[ -n ${DISPLAY:-} ]]; then
+			backend=x11
+		else
+			printf 'ERROR: Wispr Flow necesita una sesion grafica X11 o Wayland.\n' >&2
+			exit 1
+		fi
 		;;
+	wayland|x11) backend="$WISPR_FLOW_BACKEND" ;;
 	*)
 		printf 'ERROR: WISPR_FLOW_BACKEND debe ser auto, wayland o x11.\n' >&2
 		exit 2
 		;;
 esac
 
-log_message '--- whsprflow-arch wrapper start ---'
-log_session_env
-log_message "Selected Electron backend: ${backend:-auto}"
-log_message "Flow Status Indicator hidden: ${WISPR_FLOW_HIDE_STATUS_WINDOW:-0}"
-log_message "Flow Status Indicator transient: ${WISPR_FLOW_TRANSIENT_STATUS_WINDOW:-0}"
-log_message "Flow Status Indicator compact: ${WISPR_FLOW_COMPACT_STATUS_WINDOW:-0}"
+electron_args=("--ozone-platform=$backend")
+[[ ${WISPR_DISABLE_GPU:-0} == 1 ]] && electron_args+=(--disable-gpu)
 
-if ! check_display; then
-	printf 'ERROR: Wispr Flow necesita una sesion grafica.\n' >&2
-	exit 1
-fi
-
-build_electron_args "$package_type"
-
-# A persistent Flow Bar uses XWayland because Electron 42 lacks native Wayland
-# click-through. The transient dictation indicator stays on native Wayland:
-# it only exists while recording and unmapps itself when idle.
-if $force_xwayland; then
-	electron_args+=('--ozone-platform=x11')
-	log_message 'Forcing XWayland UI; Linux helper remains on Wayland'
-fi
-
+log_message "--- whsprflow-arch wrapper start (backend $backend) ---"
 cd "$HOME" || exit 1
 exec "$electron_bin" "${electron_args[@]}" "$@" >> "$log_file" 2>&1

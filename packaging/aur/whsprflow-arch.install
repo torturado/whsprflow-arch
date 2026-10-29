@@ -1,16 +1,15 @@
 post_install() {
-	cat <<'EOF'
-This package targets Omarchy 4 (Arch Linux + Hyprland with the Lua config).
-It may work on other Hyprland setups, but only Omarchy 4 is tested.
+	cat <<'MSG'
+This package targets Arch Linux with Hyprland >= 0.55 (Lua configuration),
+as shipped by Omarchy 4. Global shortcuts use the desktop portal and pasting
+uses the Wayland virtual-keyboard protocol: no input group or udev rule is
+needed.
 
 As each regular desktop user who will run Wispr Flow, execute:
   wispr-flow --setup
-Then run `wispr-flow --doctor`. If input devices are not accessible, reboot
-before trying again. If they still fail after reboot, use this explicit fallback
-as that regular user and then log out completely and back in:
-  sudo usermod -aG input "$USER"
+  wispr-flow --doctor
 Do not run Wispr Flow or its setup command as root.
-EOF
+MSG
 }
 
 post_upgrade() {
@@ -18,17 +17,17 @@ post_upgrade() {
 }
 
 pre_remove() {
-	cat <<'EOF'
+	cat <<'MSG'
 Per-user configuration is not removed automatically. Before removal, each
 regular desktop user can remove managed integration with:
   wispr-flow --autostart off
   wispr-flow --hyprland-rules off
-EOF
+MSG
 }
 
 post_remove() {
-	cat <<'EOF'
+	cat <<'MSG'
 Wispr Flow account data, preferences, logs, and any remaining user-managed
 Hyprland configuration were preserved in the regular users' home directories.
-EOF
+MSG
 }

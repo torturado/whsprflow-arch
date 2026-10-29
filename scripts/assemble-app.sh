@@ -8,8 +8,7 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 usage() {
 	cat <<'EOF'
 Uso: assemble-app.sh --version VERSION --nupkg FILE --electron-zip FILE \
-  --sqlite FILE --helper FILE --port-dir DIR --output-dir DIR \
-  [--asar-bin COMMAND]
+  --sqlite FILE --output-dir DIR [--asar-bin COMMAND]
 
 Ensamblado aislado, sin descargas ni instalacion del sistema.
 
@@ -17,8 +16,6 @@ Ensamblado aislado, sin descargas ni instalacion del sistema.
   --nupkg FILE          NUPKG oficial de Wispr Flow.
   --electron-zip FILE   ZIP oficial de Electron para Linux x86_64.
   --sqlite FILE         Modulo node_sqlite3 Linux x86_64.
-  --helper FILE         Helper Linux x86_64.
-  --port-dir DIR        Checkout local del port Linux fijado.
   --output-dir DIR      Runtime directo de salida; no debe existir.
   --asar-bin COMMAND    Ejecutable asar (por defecto: asar).
   -h, --help            Muestra esta ayuda.
@@ -51,15 +48,13 @@ version=''
 nupkg=''
 electron_zip=''
 sqlite_bin=''
-helper_bin=''
-port_dir=''
 output_dir=''
 asar_bin='asar'
 asar_seen=false
 
 while (($#)); do
 	case "$1" in
-		--version|--nupkg|--electron-zip|--sqlite|--helper|--port-dir|--output-dir|--asar-bin)
+		--version|--nupkg|--electron-zip|--sqlite|--output-dir|--asar-bin)
 			(($# >= 2)) || usage_error "$1 necesita un valor."
 			flag="$1"
 			value="$2"
@@ -68,8 +63,6 @@ while (($#)); do
 				--nupkg) set_once nupkg "$value" "$flag" ;;
 				--electron-zip) set_once electron_zip "$value" "$flag" ;;
 				--sqlite) set_once sqlite_bin "$value" "$flag" ;;
-				--helper) set_once helper_bin "$value" "$flag" ;;
-				--port-dir) set_once port_dir "$value" "$flag" ;;
 				--output-dir) set_once output_dir "$value" "$flag" ;;
 				--asar-bin)
 					$asar_seen && usage_error "$flag se indico mas de una vez."
@@ -92,8 +85,6 @@ done
 [[ -n $nupkg ]] || usage_error 'Falta --nupkg.'
 [[ -n $electron_zip ]] || usage_error 'Falta --electron-zip.'
 [[ -n $sqlite_bin ]] || usage_error 'Falta --sqlite.'
-[[ -n $helper_bin ]] || usage_error 'Falta --helper.'
-[[ -n $port_dir ]] || usage_error 'Falta --port-dir.'
 [[ -n $output_dir ]] || usage_error 'Falta --output-dir.'
 
 [[ $version =~ ^[0-9]+([.][0-9]+)*([+-][0-9A-Za-z.-]+)?$ ]] \
@@ -106,7 +97,7 @@ output_parent="$(dirname -- "$output_dir")"
 [[ -d $output_parent && -w $output_parent ]] \
 	|| die "El padre del directorio de salida no existe o no es escribible: $output_parent"
 
-for cmd in file grep install node od perl python3 realpath tr unzip; do
+for cmd in cc file grep install node od pkg-config python3 realpath tr unzip; do
 	command -v "$cmd" >/dev/null 2>&1 || die "Falta la dependencia de build '$cmd'."
 done
 asar_cmd="$(command -v "$asar_bin" 2>/dev/null)" \
@@ -123,33 +114,15 @@ canonical_file() {
 nupkg="$(canonical_file "$nupkg" 'El NUPKG')"
 electron_zip="$(canonical_file "$electron_zip" 'El ZIP de Electron')"
 sqlite_bin="$(canonical_file "$sqlite_bin" 'El modulo SQLite')"
-helper_bin="$(canonical_file "$helper_bin" 'El helper')"
-[[ -d $port_dir && -r $port_dir ]] || die "El port no es un directorio legible: $port_dir"
-port_dir="$(realpath -e -- "$port_dir")"
-
-patch_dir="$port_dir/scripts/patches"
-for port_file in \
-	"$patch_dir/helper-resolver.sh" \
-	"$patch_dir/helper-env.sh" \
-	"$patch_dir/mac-gates.sh" \
-	"$patch_dir/linux-window-frame.sh" \
-	"$patch_dir/linux-deeplink.sh" \
-	"$patch_dir/linux-renderer-chrome.sh" \
-	"$patch_dir/linux-renderer-treat-as-windows.sh" \
-	"$port_dir/scripts/verify-patches.sh" \
-	"$port_dir/scripts/launcher-common.sh" \
-	"$port_dir/scripts/doctor.sh"
-do
-	[[ -f $port_file && -r $port_file ]] || die "Falta un archivo requerido del port: $port_file"
+for support_file in main.cjs platform.cjs helper.cjs helper-launcher \
+	x11-input.c wayland-shortcuts.c; do
+	[[ -f $script_dir/runtime/$support_file ]] \
+		|| die "Falta runtime/$support_file."
 done
-[[ -f $script_dir/patches/linux-runtime-fixes.sh ]] \
-	|| die 'Falta patches/linux-runtime-fixes.sh.'
-[[ -f $script_dir/assets/UNLICENSE ]] || die 'Falta assets/UNLICENSE.'
+[[ -f $script_dir/scripts/patch-bundle.py ]] || die 'Falta scripts/patch-bundle.py.'
 
 unzip -tq "$nupkg" >/dev/null || die 'El NUPKG no es un ZIP valido.'
 unzip -tq "$electron_zip" >/dev/null || die 'El artefacto de Electron no es un ZIP valido.'
-file "$helper_bin" | grep -q 'ELF 64-bit.*x86-64' \
-	|| die 'El helper no es un ELF Linux x86_64.'
 file "$sqlite_bin" | grep -q 'ELF 64-bit.*x86-64' \
 	|| die 'El modulo SQLite no es un ELF Linux x86_64.'
 
@@ -196,90 +169,63 @@ actual_version="$(node -e 'process.stdout.write(require(process.argv[1]).version
 	|| die "Version inesperada dentro de app.asar: $actual_version"
 
 main_bundle="$work_dir/app/.webpack/main/index.js"
-hub_renderer="$work_dir/app/.webpack/renderer/hub/index.js"
 [[ -f $main_bundle ]] || die 'app.asar no contiene el bundle principal esperado.'
-[[ -f $hub_renderer ]] || die 'app.asar no contiene el renderer de Flow Hub esperado.'
+python3 "$script_dir/scripts/patch-bundle.py" "$main_bundle"
 
-if ! bash "$patch_dir/helper-resolver.sh" "$main_bundle"; then
-	bash "$script_dir/patches/helper-resolver-fallback.sh" "$main_bundle"
-fi
-if ! bash "$patch_dir/helper-env.sh" "$main_bundle"; then
-	# Wispr >= 1.6.774 factored the helper env into N(): the upstream
-	# anchor `env:{` no longer exists. Apply the nucleus-anchored fallback
-	# carrying the same WISPR_LINUX_HELPER_ENV marker.
-	bash "$script_dir/patches/helper-env-fallback.sh" "$main_bundle"
-fi
-bash "$patch_dir/mac-gates.sh" "$main_bundle"
-if ! bash "$patch_dir/linux-window-frame.sh" "$main_bundle"; then
-	bash "$script_dir/patches/window-frame-fallback.sh" "$main_bundle"
-fi
-bash "$patch_dir/linux-deeplink.sh" "$main_bundle"
-bash "$patch_dir/linux-renderer-chrome.sh" "$hub_renderer"
-
-renderer_count=0
-for renderer in "$work_dir"/app/.webpack/renderer/*/index.js; do
-	[[ -f $renderer ]] || continue
-	grep -qF 'platform?.isWindows' "$renderer" || continue
-	bash "$patch_dir/linux-renderer-treat-as-windows.sh" "$renderer"
-	renderer_count=$((renderer_count + 1))
-done
-((renderer_count > 0)) || die 'No se adapto ningun renderer a Linux.'
-
-# Warm callbacks need the same Linux deep-link handling as cold starts. The
-# singleton exits synchronously so its ready listeners cannot start services.
-perl -0777 -pi -e '
-	$n += s/(e\.app\.on\("second-instance".{0,700}?else\{)if\([\w\x24]\.[\w\x24]{2}\)(\{const [\w\x24]+=[\w\x24]+\(r\.find\(e=>e\.startsWith\("wispr-flow:)/${1}if(true)${2}/s;
-	$m += s/(title:"Flow Hub".{0,700}?)focusable:!1/${1}focusable:!0/s;
-	$q += s/(App is already running, quitting"\),void e\.app\.)quit\(\)/${1}exit()/;
-	END { die "expected one warm-deeplink, hub-focus, and singleton-exit patch; got deeplink=$n focus=$m singleton=$q\n" unless $n == 1 && $m == 1 && $q == 1 }
-' "$main_bundle"
-
-bash "$script_dir/patches/linux-runtime-fixes.sh" "$main_bundle"
-
-# Patch scripts intentionally create backups. Never ship them in the ASAR.
-shopt -s globstar nullglob dotglob
-rm -f "$work_dir"/app/**/*.orig
+# The Linux layer becomes the entry point and loads the patched bundle.
+install -m 0644 "$script_dir/runtime/main.cjs" "$work_dir/app/linux-main.cjs"
+install -m 0644 "$script_dir/runtime/platform.cjs" "$work_dir/app/linux-platform.cjs"
+# shellcheck disable=SC2016 # JavaScript source, expanded by Node.
+node -e '
+	const fs = require("node:fs");
+	const file = process.argv[1];
+	const metadata = JSON.parse(fs.readFileSync(file, "utf8"));
+	metadata.main = "linux-main.cjs";
+	fs.writeFileSync(file, `${JSON.stringify(metadata, null, 2)}\n`);
+' "$work_dir/app/package.json"
 
 native_dir="$work_dir/app/.webpack/main/native_modules/build/Release"
 mkdir -p "$native_dir"
 install -m 0755 "$sqlite_bin" "$native_dir/node_sqlite3.node"
 [[ $(od -An -N4 -tx1 "$native_dir/node_sqlite3.node" | tr -d ' \n') == 7f454c46 ]] \
 	|| die 'El modulo SQLite no conserva la cabecera ELF esperada.'
+rm -f "$work_dir/app/.webpack/main/native_modules/lib"/crypt32-*.node
 
-node --check "$main_bundle"
+for script in "$main_bundle" "$work_dir/app/linux-main.cjs" "$work_dir/app/linux-platform.cjs"; do
+	node --check "$script"
+done
 for renderer in "$work_dir"/app/.webpack/renderer/*/index.js; do
 	[[ -f $renderer ]] && node --check "$renderer"
 done
 
 resources_dst="$work_dir/runtime/resources"
-mkdir -p "$resources_dst/Release"
+rm -f "$resources_dst/default_app.asar"
 cp -a "$resources_src/assets" "$resources_dst/assets"
 cp -a "$resources_src/migrations" "$resources_dst/migrations"
 for extra in ax-inspect-lib.mjs ax-inspect-server.mjs ax-inspect.mjs; do
 	[[ -f $resources_src/$extra ]] && cp "$resources_src/$extra" "$resources_dst/$extra"
 done
 
-rm -f "$work_dir/app/.webpack/main/native_modules/lib"/crypt32-*.node
 "$asar_cmd" pack "$work_dir/app" "$resources_dst/app.asar" --unpack '*.node'
-install -m 0755 "$sqlite_bin" \
-	"$resources_dst/app.asar.unpacked/.webpack/main/native_modules/build/Release/node_sqlite3.node"
 "$asar_cmd" list "$resources_dst/app.asar" > "$work_dir/asar-files.txt"
+grep -qx '/linux-main.cjs' "$work_dir/asar-files.txt" \
+	|| die 'El ASAR final no contiene la capa Linux.'
 if grep -q 'crypt32-' "$work_dir/asar-files.txt"; then
 	die 'El ASAR final todavia referencia modulos crypt32 exclusivos de Windows.'
 fi
-if grep -q '\.orig$' "$work_dir/asar-files.txt"; then
-	die 'El ASAR final todavia contiene backups de los parches.'
-fi
 
-install -m 0755 "$helper_bin" "$resources_dst/Release/wispr-flow-linux-helper"
-install -m 0644 "$script_dir/assets/UNLICENSE" "$resources_dst/Release/helper.UNLICENSE"
-bash "$port_dir/scripts/verify-patches.sh" "$resources_dst/app.asar"
+info 'Compilando los helpers nativos Linux'
+install -m 0644 "$script_dir/runtime/helper.cjs" "$resources_dst/linux-helper.cjs"
+install -m 0755 "$script_dir/runtime/helper-launcher" "$resources_dst/linux-helper-launcher"
+mkdir -p "$resources_dst/bin"
+cc -O2 -Wall -Wextra -Werror "$script_dir/runtime/x11-input.c" \
+	-o "$resources_dst/bin/linux-x11-input" -lX11 -lXtst
+IFS=' ' read -ra gio_flags <<< "$(pkg-config --cflags --libs gio-2.0)"
+cc -O2 -Wall -Wextra -Werror "$script_dir/runtime/wayland-shortcuts.c" \
+	-o "$resources_dst/bin/linux-wayland-shortcuts" "${gio_flags[@]}"
 
 mv "$work_dir/runtime/electron" "$work_dir/runtime/wispr-flow"
 chmod 0755 "$work_dir/runtime/wispr-flow"
-install -m 0644 "$port_dir/scripts/launcher-common.sh" \
-	"$work_dir/runtime/launcher-common.sh"
-install -m 0644 "$port_dir/scripts/doctor.sh" "$work_dir/runtime/doctor.sh"
 printf '%s\n' "$version" > "$work_dir/runtime/app-version"
 
 info 'Verificando el runtime ensamblado'
@@ -288,25 +234,20 @@ for runtime_file in \
 	"$work_dir/runtime/chrome-sandbox" \
 	"$resources_dst/app.asar" \
 	"$resources_dst/app.asar.unpacked/.webpack/main/native_modules/build/Release/node_sqlite3.node" \
-	"$resources_dst/Release/wispr-flow-linux-helper" \
-	"$resources_dst/Release/helper.UNLICENSE" \
-	"$work_dir/runtime/launcher-common.sh" \
-	"$work_dir/runtime/doctor.sh" \
+	"$resources_dst/linux-helper.cjs" \
+	"$resources_dst/linux-helper-launcher" \
+	"$resources_dst/bin/linux-x11-input" \
+	"$resources_dst/bin/linux-wayland-shortcuts" \
 	"$work_dir/runtime/app-version"
 do
 	[[ -f $runtime_file ]] || die "El runtime final esta incompleto: $runtime_file"
 done
 [[ -x $work_dir/runtime/wispr-flow ]] || die 'El binario Electron final no es ejecutable.'
-[[ -x $resources_dst/Release/wispr-flow-linux-helper ]] || die 'El helper final no es ejecutable.'
 [[ ! -e $work_dir/runtime/electron ]] || die 'El binario Electron no fue renombrado.'
 [[ $(< "$work_dir/runtime/app-version") == "$version" ]] || die 'app-version es incorrecto.'
 cmp -s "$sqlite_bin" \
 	"$resources_dst/app.asar.unpacked/.webpack/main/native_modules/build/Release/node_sqlite3.node" \
 	|| die 'El SQLite final no coincide con el input verificado.'
-cmp -s "$helper_bin" "$resources_dst/Release/wispr-flow-linux-helper" \
-	|| die 'El helper final no coincide con el input verificado.'
-cmp -s "$script_dir/assets/UNLICENSE" "$resources_dst/Release/helper.UNLICENSE" \
-	|| die 'La licencia del helper final es incorrecta.'
 
 # The work directory is on the output filesystem, so this final rename publishes
 # the already-verified runtime atomically and leaves no partial output on error.

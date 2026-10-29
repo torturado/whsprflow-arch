@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+resources_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+export ELECTRON_RUN_AS_NODE=1
+exec "$resources_dir/../wispr-flow" "$resources_dir/linux-helper.cjs"

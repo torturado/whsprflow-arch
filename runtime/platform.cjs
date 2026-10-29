@@ -1,0 +1,764 @@
+const {
+  app,
+  clipboard,
+  globalShortcut,
+  systemPreferences,
+} = require("electron");
+const { execFile, execFileSync, spawn } = require("node:child_process");
+const { createConnection } = require("node:net");
+const { createInterface } = require("node:readline");
+const { promisify } = require("node:util");
+const { join } = require("node:path");
+const os = require("node:os");
+const execute = promisify(execFile);
+// Must match the installed wispr-flow.desktop; see linux-main.cjs.
+const appId = "wispr-flow";
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const keyNames = new Map([
+  [8, "BackSpace"],
+  [9, "Tab"],
+  [13, "Return"],
+  [27, "Escape"],
+  [32, "space"],
+  [33, "Page_Up"],
+  [34, "Page_Down"],
+  [35, "End"],
+  [36, "Home"],
+  [37, "Left"],
+  [38, "Up"],
+  [39, "Right"],
+  [40, "Down"],
+  [46, "Delete"],
+  [91, "Super"],
+  [92, "Super"],
+  [160, "Shift"],
+  [161, "Shift"],
+  [162, "Control"],
+  [163, "Control"],
+  [164, "Alt"],
+  [165, "Alt"],
+]);
+
+function accelerator(shortcut) {
+  const names = shortcut.split("+").map((part) => {
+    const code = Number(part);
+    if (keyNames.has(code)) return keyNames.get(code);
+    if (code >= 48 && code <= 90) return String.fromCharCode(code);
+    if (code >= 112 && code <= 135) return `F${code - 111}`;
+    return null;
+  });
+  if (names.some((name) => name === null)) return null;
+  // Compositor bindings and Electron accelerators both need a non-modifier key.
+  if (
+    names.every((name) => ["Shift", "Control", "Alt", "Super"].includes(name))
+  )
+    return null;
+  const aliases = {
+    space: "Space",
+    Return: "Return",
+    BackSpace: "Backspace",
+    Page_Up: "PageUp",
+    Page_Down: "PageDown",
+  };
+  return [...new Set(names)].map((name) => aliases[name] ?? name).join("+");
+}
+
+// Terminals paste with Ctrl+Shift+V.
+const terminalClasses = new Set([
+  "alacritty",
+  "com.mitchellh.ghostty",
+  "dev.warp.warp",
+  "foot",
+  "kitty",
+  "org.wezfurlong.wezterm",
+  "urxvt",
+  "xterm",
+]);
+
+function isTerminal(windowClass) {
+  const name = windowClass.toLowerCase();
+  return terminalClasses.has(name) || name.includes("terminal");
+}
+
+function keycode(input) {
+  const fixed = {
+    ControlLeft: 162,
+    ControlRight: 163,
+    AltLeft: 164,
+    AltRight: 165,
+    ShiftLeft: 160,
+    ShiftRight: 161,
+    MetaLeft: 91,
+    MetaRight: 92,
+    Space: 32,
+    Escape: 27,
+    Enter: 13,
+    Tab: 9,
+    Backspace: 8,
+    Delete: 46,
+    ArrowLeft: 37,
+    ArrowUp: 38,
+    ArrowRight: 39,
+    ArrowDown: 40,
+  };
+  if (fixed[input.code]) return fixed[input.code];
+  if (/^Key[A-Z]$/.test(input.code)) return input.code.charCodeAt(3);
+  if (/^Digit[0-9]$/.test(input.code)) return input.code.charCodeAt(5);
+  if (/^F\d+$/.test(input.code)) return 111 + Number(input.code.slice(1));
+  return null;
+}
+
+function install(integration) {
+  const resources = process.resourcesPath;
+  const x11Input = join(resources, "bin/linux-x11-input");
+  const waylandInput = "wtype";
+  const waylandClipboard = "wl-copy";
+  const waylandShortcuts = join(resources, "bin/linux-wayland-shortcuts");
+  let helper = null;
+  let portal = null;
+  let shortcutsReady = false;
+  let shortcutSignature = "";
+  let registrationQueue = Promise.resolve();
+  let keyIndex = 0;
+  const registered = new Set();
+  const pressed = new Set();
+  const metadataKeys = new Set(["uuid", "sentryTrace", "sentryBaggage"]);
+  const send = (message) => {
+    if (helper?.connected) helper.send(message);
+  };
+  const event = (name, payload) =>
+    send({ type: "event", name, body: { payload } });
+  // The Windows helper asks the app to play the dictation cues; the app plays
+  // them in the Hub without consulting the sound preference itself. These two
+  // messages carry a bare boolean instead of a payload object.
+  const playSound = (name) => {
+    if (integration.getState().prefs?.user.enableSounds !== false)
+      send({ type: "event", name, body: true });
+  };
+
+  function emitKeys(codes, release) {
+    for (const code of release ? [...codes].reverse() : codes) {
+      if (release) pressed.delete(code);
+      else pressed.add(code);
+      event("KeypressEvent", {
+        eventType: release ? "key_event_release" : "key_event_press",
+        key: code,
+        index: ++keyIndex,
+      });
+    }
+  }
+
+  async function activeApp() {
+    if (process.env.HYPRLAND_INSTANCE_SIGNATURE) {
+      const { stdout } = await execute("hyprctl", ["-j", "activewindow"], {
+        timeout: 1000,
+      });
+      const window = JSON.parse(stdout);
+      return {
+        appName: window.class ?? "",
+        bundleId: window.class ?? "",
+        url: "",
+        windowTitle: window.title ?? "",
+        address: window.address,
+      };
+    }
+    const { stdout } = await execute(x11Input, ["active"], { timeout: 1000 });
+    const [name, title, windowId] = stdout.split("\0");
+    return {
+      appName: name,
+      bundleId: name,
+      url: "",
+      windowTitle: title,
+      windowId,
+    };
+  }
+
+  function registerShortcuts() {
+    registrationQueue = registrationQueue.then(
+      configureShortcuts,
+      configureShortcuts,
+    );
+    return registrationQueue;
+  }
+
+  async function configureShortcuts() {
+    const state = integration.getState();
+    let shortcuts = state.prefs?.user.shortcuts ?? {};
+    // Upstream defaults bind the Mac Fn key, which has no Linux accelerator.
+    if (
+      Object.keys(shortcuts).some((shortcut) =>
+        shortcut.split("+").includes("-1"),
+      )
+    ) {
+      shortcuts = {
+        "162+164+68": "ptt",
+        "162+164+32": "popo",
+        "162+164+86": "paste_last_text",
+        "162+164+67": "copy_last_text",
+      };
+      integration.updatePreferences({ shortcuts });
+    }
+    if (!Object.values(shortcuts).includes("ptt")) {
+      shortcuts = { ...shortcuts, "162+164+68": "ptt" };
+      integration.updatePreferences({ shortcuts });
+    }
+    const signature = JSON.stringify(shortcuts);
+    if (signature === shortcutSignature && (shortcutsReady || portal)) return;
+    shortcutSignature = signature;
+    if (
+      Object.entries(shortcuts).some(
+        ([shortcut, action]) =>
+          !["dismiss", "paste_event", "copy_event", "undo"].includes(action) &&
+          !accelerator(shortcut),
+      )
+    ) {
+      integration.notifyError(
+        "Algún atajo solo usa modificadores o teclas que Linux no admite. Cámbialo en Ajustes.",
+      );
+    }
+    shortcutsReady = false;
+    if (!process.env.WAYLAND_DISPLAY) {
+      for (const shortcut of registered) globalShortcut.unregister(shortcut);
+    }
+    registered.clear();
+    if (portal) {
+      const previous = portal;
+      await new Promise((resolve) => {
+        previous.once("close", resolve);
+        previous.kill();
+      });
+      portal = null;
+    }
+    if (process.env.WAYLAND_DISPLAY) {
+      const bindings = new Map();
+      const args = [appId];
+      const hyprland = Boolean(process.env.HYPRLAND_INSTANCE_SIGNATURE);
+      const existing = hyprland
+        ? JSON.parse(
+            execFileSync("hyprctl", ["-j", "binds"], {
+              encoding: "utf8",
+              timeout: 1000,
+            }),
+          )
+        : [];
+      const descriptions = {
+        ptt: "Hold to dictate",
+        popo: "Start or stop dictation",
+        paste_last_text: "Paste the last transcript",
+        copy_last_text: "Copy the last transcript",
+      };
+      for (const [shortcut, action] of Object.entries(shortcuts)) {
+        if (["dismiss", "paste_event", "copy_event", "undo"].includes(action))
+          continue;
+        const binding = accelerator(shortcut);
+        if (!binding) continue;
+        const parts = binding.split("+");
+        const mask = parts.reduce(
+          (total, part) =>
+            total | { Shift: 1, Control: 4, Alt: 8, Super: 64 }[part],
+          0,
+        );
+        const key = parts.find(
+          (part) => !["Shift", "Control", "Alt", "Super"].includes(part),
+        );
+        if (
+          existing.some(
+            (entry) =>
+              entry.modmask === mask &&
+              entry.key?.toLowerCase() === key?.toLowerCase(),
+          )
+        ) {
+          integration.notifyError(
+            `El atajo ${binding} ya está en uso. Cámbialo en Ajustes.`,
+          );
+          continue;
+        }
+        const trigger = binding
+          .split("+")
+          .map(
+            (part) =>
+              ({ Control: "CTRL", Alt: "ALT", Shift: "SHIFT", Super: "LOGO" })[
+                part
+              ] ?? part,
+          )
+          .join("+");
+        bindings.set(shortcut, shortcut.split("+").map(Number));
+        args.push(
+          shortcut,
+          trigger,
+          descriptions[action] ?? `Wispr Flow: ${action}`,
+        );
+      }
+      const child = spawn(waylandShortcuts, args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          ...(hyprland ? { WISPR_FLOW_HYPRLAND_BINDINGS: "1" } : {}),
+        },
+      });
+      portal = child;
+      createInterface({ input: child.stdout }).on("line", (line) => {
+        if (portal !== child) return;
+        const [type, id] = line.split("\t");
+        if (type === "bound") registered.add(id);
+        if (type === "ready") {
+          shortcutsReady = registered.size > 0;
+          console.log(`Wayland shortcuts registered: ${registered.size}`);
+        }
+        const codes = bindings.get(id);
+        if (codes && (type === "press" || type === "release"))
+          emitKeys(codes, type === "release");
+        if (type === "release" && shortcuts[id] === "copy_last_text") {
+          const text = integration.getState().lastTranscription;
+          if (text) {
+            try {
+              copyWaylandText(text);
+            } catch (error) {
+              integration.notifyError(error.message);
+            }
+          }
+        }
+      });
+      child.stderr.on("data", (data) => console.error(data.toString().trim()));
+      child.on("error", (error) =>
+        console.error(`Wayland shortcut service failed: ${error.message}`),
+      );
+      child.once("close", () => {
+        if (portal === child) {
+          portal = null;
+          shortcutsReady = false;
+        }
+      });
+      return;
+    }
+    for (const [shortcut, action] of Object.entries(shortcuts)) {
+      if (["dismiss", "paste_event", "copy_event", "undo"].includes(action))
+        continue;
+      const binding = accelerator(shortcut);
+      if (!binding) continue;
+      const bound = globalShortcut.register(binding, async () => {
+        const codes = shortcut.split("+").map(Number);
+        if (codes.every((code) => pressed.has(code))) return;
+        emitKeys(codes, false);
+        const symbols = binding.split("+").map(
+          (key) =>
+            ({
+              Control: "Control_L",
+              Alt: "Alt_L",
+              Shift: "Shift_L",
+              Super: "Super_L",
+              Space: "space",
+            })[key] ?? key,
+        );
+        try {
+          await execute(x11Input, ["release", ...symbols], { timeout: 245000 });
+        } catch (error) {
+          console.error(`Linux shortcut release failed: ${error.message}`);
+        } finally {
+          emitKeys(codes, true);
+        }
+      });
+      if (bound) registered.add(binding);
+      else console.error(`Linux shortcut could not be registered: ${binding}`);
+    }
+    shortcutsReady = registered.size > 0;
+    console.log(`Linux shortcuts registered: ${[...registered].join(", ")}`);
+  }
+
+  async function simulateKey(payload) {
+    const name =
+      keyNames.get(payload.keycode) ??
+      (payload.keycode >= 48 && payload.keycode <= 90
+        ? String.fromCharCode(payload.keycode)
+        : null);
+    if (!name) throw new Error(`Unsupported Linux keycode: ${payload.keycode}`);
+    const modifiers = payload.flags.map((flag) => {
+      const modifier = {
+        ctrl: "ctrl",
+        control: "ctrl",
+        shift: "shift",
+        alt: "alt",
+        option: "alt",
+        super: "logo",
+        cmd: "logo",
+        command: "logo",
+      }[flag.toLowerCase()];
+      if (!modifier) throw new Error(`Unsupported Linux key modifier: ${flag}`);
+      return modifier;
+    });
+    if (process.env.WAYLAND_DISPLAY) {
+      await execute(
+        waylandInput,
+        [
+          ...modifiers.flatMap((modifier) => ["-M", modifier]),
+          "-k",
+          name,
+          ...[...modifiers].reverse().flatMap((modifier) => ["-m", modifier]),
+        ],
+        { timeout: 3000 },
+      );
+    } else {
+      await execute(
+        x11Input,
+        [
+          "key",
+          ...modifiers.map(
+            (modifier) =>
+              ({
+                ctrl: "Control_L",
+                shift: "Shift_L",
+                alt: "Alt_L",
+                logo: "Super_L",
+              })[modifier],
+          ),
+          name,
+        ],
+        { timeout: 3000 },
+      );
+    }
+  }
+
+  async function paste(payload) {
+    const start = performance.now();
+    const previous = {
+      text: clipboard.readText(),
+      html: clipboard.readHTML(),
+      rtf: clipboard.readRTF(),
+      image: clipboard.readImage(),
+    };
+    try {
+      const target = await activeApp();
+      const terminal = isTerminal(target.bundleId);
+      clipboard.write({
+        text: payload.text,
+        ...(payload.htmlText ? { html: payload.htmlText } : {}),
+      });
+      if (process.env.WAYLAND_DISPLAY) {
+        // A background Wayland client cannot claim wl_data_device's selection
+        // without an input serial. wl-copy uses the compositor's data-control
+        // protocol, so the real clipboard is ready before the paste keystroke.
+        copyWaylandText(payload.text);
+        await execute(
+          waylandInput,
+          [
+            "-M",
+            "ctrl",
+            ...(terminal ? ["-M", "shift"] : []),
+            "-k",
+            "v",
+            ...(terminal ? ["-m", "shift"] : []),
+            "-m",
+            "ctrl",
+          ],
+          { timeout: 3000 },
+        );
+      } else {
+        await execute(
+          x11Input,
+          terminal ? ["key", "Control_L", "Shift_L", "v"] : ["paste"],
+          { timeout: 3000 },
+        );
+      }
+      event("PasteOutcome", {
+        pasteId: payload.pasteId,
+        success: true,
+        timeElapsedMs: performance.now() - start,
+      });
+      if (!process.env.WAYLAND_DISPLAY) {
+        await pause(400);
+        if (clipboard.readText() === payload.text) clipboard.write(previous);
+      }
+    } catch (error) {
+      event("PasteOutcome", {
+        pasteId: payload.pasteId,
+        success: false,
+        reason: error.message,
+        timeElapsedMs: performance.now() - start,
+      });
+      throw error;
+    }
+  }
+
+  function copyWaylandText(text) {
+    execFileSync(waylandClipboard, ["--type", "text/plain;charset=utf-8"], {
+      input: text,
+      timeout: 1000,
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+  }
+
+  async function handle(request) {
+    const type = Object.keys(request).find((name) => !metadataKeys.has(name));
+    const payload = request[type]?.payload;
+    const response = (name, value) => ({ [name]: { payload: value } });
+    switch (type) {
+      case "IsReady":
+        return {
+          ACK: true,
+          TapState: { payload: { tapEnabled: shortcutsReady } },
+        };
+      case "GetAccessibilityStatus":
+        return response("AccessibilityStatus", { status: shortcutsReady });
+      case "RequestAccessibilityPermission":
+        await registerShortcuts();
+        return { ACK: true };
+      case "GetTapState":
+        return response("TapState", { tapEnabled: shortcutsReady });
+      case "GetMicrophonePrivacyStatus": {
+        const status = systemPreferences.getMediaAccessStatus("microphone");
+        return response("MicrophonePrivacyStatus", {
+          desktopAppAccessEnabled: status !== "denied",
+          microphoneAccessEnabled: status !== "denied",
+        });
+      }
+      case "GetHardwareInfo":
+        return response("HardwareInfo", {
+          hasAppleFnKey: false,
+          isClamshellMode: false,
+        });
+      case "GetDeviceInfo":
+        return response("DeviceInfo", {
+          status: "partial",
+          osName: "Linux",
+          osVersion: os.release(),
+          model: os.machine(),
+        });
+      case "GetActiveAppInfo":
+      case "GetAppInfo": {
+        const info = await activeApp();
+        return response(
+          type === "GetAppInfo" ? "AppInfo" : "ActiveAppInfo",
+          type === "GetAppInfo"
+            ? { appName: info.appName, bundleId: info.bundleId, url: "" }
+            : {
+                appName: info.appName,
+                bundleId: info.bundleId,
+                url: "",
+                windowTitle: info.windowTitle,
+              },
+        );
+      }
+      case "GetTextBoxInfo":
+        return response("TextBoxInfo", {
+          accessibilityIsFunctioning: false,
+          couldNotGetTextBoxInfo: true,
+          isEditable: false,
+          contents: "",
+          beforeText: "",
+          afterText: "",
+          selectedText: "",
+        });
+      case "CheckStaleKeys":
+        return response("StaleKeysResponse", {
+          staleKeys: payload.keycodes.filter((key) => !pressed.has(key)),
+        });
+      case "UpdateShortcuts":
+        await registerShortcuts();
+        return { ACK: true };
+      case "StartAllIntervals":
+      case "StartAccessibilityServices":
+      case "StopAllIntervals":
+      case "UpdateFeatureFlags":
+      case "AudioCodecChanged":
+      case "CancelPaste":
+      case "RecordingStarted":
+        return { ACK: true };
+      case "DictationStop":
+        playSound("PlayDictationStopSound");
+        return { ACK: true };
+      case "DictationStart": {
+        playSound("PlayDictationStartSound");
+        const info = await activeApp();
+        event("AppInfoUpdate", {
+          appName: info.appName,
+          bundleId: info.bundleId,
+          url: "",
+          windowTitle: info.windowTitle,
+        });
+        return { ACK: true };
+      }
+      case "PasteText":
+        await paste(payload);
+        return { ACK: true };
+      case "SimulateKeyPress":
+        await simulateKey(payload);
+        return { ACK: true };
+      case "GetSystemAudioStatus":
+        return response("SystemAudioStatus", {
+          authorized: false,
+          determined: true,
+        });
+      case "SetMicrophoneHoldersMonitor":
+        return response("MicrophoneHoldersMonitorStatus", {
+          subscribed: false,
+          supported: false,
+        });
+      case "GetMicrophoneHolders":
+        return response("MicrophoneHolders", {
+          deviceInUse: false,
+          detectionMethod: "unsupported",
+          holders: [],
+        });
+      case "HelperAppShutdown":
+        setTimeout(() => send({ type: "shutdown" }), 50);
+        return { ACK: true };
+      default:
+        throw new Error(`Linux helper does not support ${type}`);
+    }
+  }
+
+  app.on("wispr-linux-helper-created", (child) => {
+    helper = child;
+    keyIndex = 0;
+    pressed.clear();
+    child.on("message", async (message) => {
+      if (message.type !== "request" || !message.request) return;
+      const request = message.request;
+      let response;
+      try {
+        response = await handle(request);
+      } catch (error) {
+        response = {
+          HelperAPIError: {
+            payload: { type: "SOME_ERROR_TYPES", description: error.message },
+          },
+        };
+      }
+      if (child.connected)
+        child.send({
+          type: "response",
+          response: { uuid: request.uuid, ...response },
+        });
+    });
+    child.once("close", () => {
+      if (helper === child) helper = null;
+    });
+  });
+
+  app.on("web-contents-created", (_event, contents) => {
+    contents.on("before-input-event", (_event, input) => {
+      const code = keycode(input);
+      if (code === null || input.isAutoRepeat) return;
+      if (!integration.getState().isRecordingKeybind && !pressed.has(code))
+        return;
+      emitKeys([code], input.type === "keyUp");
+    });
+  });
+  app.once("will-quit", () => {
+    if (!process.env.WAYLAND_DISPLAY) {
+      for (const shortcut of registered) globalShortcut.unregister(shortcut);
+    }
+    portal?.kill();
+  });
+  if (process.env.HYPRLAND_INSTANCE_SIGNATURE) {
+    // The status overlay is a large transparent window. Hyprland would blur
+    // and decorate its whole rectangle and ignore Electron's position, so it
+    // gets a dedicated rule and is moved to the bounds the app requests.
+    // Electron's title is replaced by the page title after the first map,
+    // and Hyprland records the current title again on every remap.
+    const statusTitles = ["Flow Status Indicator", "Status"];
+    let statusWindow = null;
+    let statusBounds = null;
+    let statusPlacement = Promise.resolve();
+    // Registered synchronously so the rule exists before the overlay maps.
+    // Hyprland hit-tests windows by their rectangle, ignoring the transparent
+    // input region, so only no_focus lets clicks reach the windows below.
+    const configureStatusRule = () => {
+      try {
+        const output = execFileSync(
+          "hyprctl",
+          [
+            "eval",
+            `hl.window_rule({name="wispr_flow_status",match={class="^${appId}$",title="^(${statusTitles.join("|")})$"},float=true,pin=true,no_focus=true,no_follow_mouse=true,no_shortcuts_inhibit=true,no_blur=true,no_shadow=true,no_dim=true,no_anim=true,decorate=false,border_size=0,rounding=0})`,
+          ],
+          { encoding: "utf8", timeout: 1000 },
+        );
+        if (!output.startsWith("ok")) throw new Error(output.trim());
+      } catch (error) {
+        console.error(`Hyprland status rule failed: ${error.message}`);
+      }
+    };
+    const placeStatusWindow = () => {
+      statusPlacement = statusPlacement
+        .then(async () => {
+          if (!statusBounds || !statusWindow?.isVisible()) return;
+          const { stdout } = await execute("hyprctl", ["-j", "clients"], {
+            timeout: 1000,
+          });
+          const client = JSON.parse(stdout).find(
+            (entry) =>
+              entry.pid === process.pid &&
+              statusTitles.includes(entry.initialTitle),
+          );
+          if (!client) return;
+          const x = Math.round(statusBounds.x);
+          const y = Math.round(statusBounds.y);
+          // Toggling floating mode drops the pin and recentres the window, so
+          // both are restored along with the position.
+          const window = `window="address:${client.address}"`;
+          const actions = [
+            !client.floating &&
+              `hl.dsp.window.float({action="enable",${window}})`,
+            !client.pinned && `hl.dsp.window.pin({action="enable",${window}})`,
+            (client.at[0] !== x || client.at[1] !== y) &&
+              `hl.dsp.window.move({x=${x},y=${y},${window}})`,
+          ].filter(Boolean);
+          if (actions.length === 0) return;
+          const { stdout: result } = await execute(
+            "hyprctl",
+            [
+              "eval",
+              actions.map((action) => `hl.dispatch(${action})`).join(";"),
+            ],
+            { timeout: 1000 },
+          );
+          if (!result.startsWith("ok")) throw new Error(result.trim());
+        })
+        .catch((error) =>
+          console.error(`Hyprland status placement failed: ${error.message}`),
+        );
+    };
+    configureStatusRule();
+    app.on("wispr-linux-status-window-created", (window, bounds) => {
+      statusWindow = window;
+      statusBounds = bounds;
+      for (const method of ["setBounds", "setContentBounds"]) {
+        const original = window[method].bind(window);
+        window[method] = (next, ...rest) => {
+          original(next, ...rest);
+          if (statusWindow !== window) return;
+          statusBounds = { ...statusBounds, ...next };
+          placeStatusWindow();
+        };
+      }
+      window.on("show", placeStatusWindow);
+    });
+
+    const socket = createConnection(
+      join(
+        process.env.XDG_RUNTIME_DIR,
+        "hypr",
+        process.env.HYPRLAND_INSTANCE_SIGNATURE,
+        ".socket2.sock",
+      ),
+    );
+    createInterface({ input: socket }).on("line", (line) => {
+      if (/^(openwindow|changefloatingmode|pin)>>/.test(line))
+        placeStatusWindow();
+      if (line.startsWith("configreloaded>>")) {
+        configureStatusRule();
+        shortcutSignature = "";
+        registerShortcuts().catch((error) =>
+          console.error(`Linux shortcut refresh failed: ${error.message}`),
+        );
+      }
+    });
+    socket.on("error", (error) =>
+      console.error(`Hyprland event connection failed: ${error.message}`),
+    );
+    app.once("will-quit", () => socket.destroy());
+  }
+}
+
+module.exports = { install };

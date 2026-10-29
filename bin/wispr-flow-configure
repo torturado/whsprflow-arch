@@ -2,8 +2,6 @@
 
 set -Eeuo pipefail
 
-config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/Wispr Flow"
-config_file="$config_dir/config.json"
 hypr_dir="${XDG_CONFIG_HOME:-$HOME/.config}/hypr"
 hypr_main="$hypr_dir/hyprland.conf"
 hypr_lua="$hypr_dir/hyprland.lua"
@@ -24,73 +22,6 @@ rules_owner_lua='-- Managed by whsprflow-arch. Only the real Flow Hub is affecte
 die() {
 	printf 'ERROR: %s\n' "$*" >&2
 	exit 1
-}
-
-have_jq() {
-	command -v jq >/dev/null 2>&1 || die "Falta 'jq'."
-}
-
-rewrite_config() {
-	local hide_bar="$1" reset_shortcut="${2:-false}"
-	have_jq
-	mkdir -p "$config_dir"
-	umask 077
-	local tmp
-	tmp="$(mktemp "$config_dir/config.json.XXXXXX")"
-	if [[ -f $config_file ]]; then
-		jq --arg hide "$hide_bar" --arg reset "$reset_shortcut" '
-			.prefs = (.prefs // {}) |
-			.prefs.cache = (.prefs.cache // {}) |
-			.prefs.user = (.prefs.user // {}) |
-			(
-				if $reset == "true" then "160+162"
-				else (
-					[.prefs.user.shortcuts // {} | to_entries[] |
-						select(.value == "ptt" and (.key | test("^-?[0-9]+(\\+-?[0-9]+)+$")))] |
-					.[0].key // "160+162"
-				)
-				end
-			) as $pttKey |
-			($pttKey | split("+") | map(tonumber)) as $pttCodes |
-			.prefs.user.shortcuts = (
-				((.prefs.user.shortcuts // {}) | with_entries(select(.value != "ptt")))
-				+ {($pttKey): "ptt"}
-			) |
-			.prefs.cache.splitKeybinds = (
-				((.prefs.cache.splitKeybinds // []) | map(select(.value != "ptt")))
-				+ [{"shortcut": $pttCodes, "value": "ptt"}]
-			) |
-			if $hide == "true" then .prefs.user.hideFlowBarPermanently = true else . end
-		' "$config_file" > "$tmp"
-	else
-		jq -n --arg hide "$hide_bar" '
-			{
-				prefs: {
-					cache: {splitKeybinds: [{shortcut: [160, 162], value: "ptt"}]},
-					user: {
-						shortcuts: {"160+162": "ptt"},
-						modifierShortcut: "164",
-						hideFlowBarPermanently: ($hide == "true"),
-						openAtLogin: false
-					}
-				}
-			}
-		' > "$tmp"
-	fi
-	mv "$tmp" "$config_file"
-	chmod 0600 "$config_file"
-}
-
-ptt_shortcut() {
-	jq -r '[.prefs.user.shortcuts // {} | to_entries[] | select(.value == "ptt")] | .[0].key // empty' "$config_file"
-}
-
-shortcut_label() {
-	case "$1" in
-		160+162|161+162|160+163|161+163) printf 'Ctrl+Shift' ;;
-		91+162|91+163|92+162|92+163|162+91|163+91|162+92|163+92) printf 'Ctrl+Super' ;;
-		*) printf 'codigos %s' "$1" ;;
-	esac
 }
 
 hypr_entry_mode() {
@@ -187,15 +118,6 @@ hl.window_rule({
 	persistent_size = true,
 	no_shortcuts_inhibit = true,
 })
-
-hl.window_rule({
-	match = { class = "^wispr-flow$", title = "^(Status|Flow Status Indicator)$" },
-	float = true,
-	no_focus = true,
-	no_follow_mouse = true,
-	no_shortcuts_inhibit = true,
-	border_size = 0,
-})
 EOF
 	mv "$tmp" "$hypr_rules_lua"
 	chmod 0644 "$hypr_rules_lua"
@@ -233,11 +155,6 @@ windowrule = center on, match:class ^wispr-flow$, match:title ^((Flow )?Hub|Wisp
 windowrule = size 1350 850, match:class ^wispr-flow$, match:title ^((Flow )?Hub|Wispr Flow)$
 windowrule = persistent_size on, match:class ^wispr-flow$, match:title ^((Flow )?Hub|Wispr Flow)$
 windowrule = no_shortcuts_inhibit on, match:class ^wispr-flow$, match:title ^((Flow )?Hub|Wispr Flow)$
-windowrule = float on, match:class ^wispr-flow$, match:title ^(Status|Flow Status Indicator)$
-windowrule = no_focus on, match:class ^wispr-flow$, match:title ^(Status|Flow Status Indicator)$
-windowrule = no_follow_mouse on, match:class ^wispr-flow$, match:title ^(Status|Flow Status Indicator)$
-windowrule = no_shortcuts_inhibit on, match:class ^wispr-flow$, match:title ^(Status|Flow Status Indicator)$
-windowrule = border_size 0, match:class ^wispr-flow$, match:title ^(Status|Flow Status Indicator)$
 EOF
 				mv "$tmp" "$hypr_rules"
 				chmod 0644 "$hypr_rules"
@@ -329,51 +246,6 @@ EOF
 }
 
 case "${1:-}" in
-	bootstrap)
-		hide=false
-		[[ ${2:-} == --hide-flow-bar ]] && hide=true
-		rewrite_config "$hide"
-		key="$(ptt_shortcut)"
-		printf 'Atajo PTT Linux configurado: %s\n' "$(shortcut_label "$key")"
-		if $hide; then
-			printf 'Flow Bar oculta para evitar la superficie transparente de Hyprland.\n'
-		fi
-		;;
-	fix-shortcut)
-		rewrite_config false true
-		printf 'Atajo PTT reparado: Ctrl+Shift. Reinicia Wispr Flow.\n'
-		;;
-	flow-bar)
-		have_jq
-		[[ -f $config_file ]] || die 'Ejecuta Wispr Flow una vez antes de cambiar Flow Bar.'
-		case "${2:-}" in
-			on) value=false ;;
-			off) value=true ;;
-			*) die 'Uso: wispr-flow --flow-bar on|off' ;;
-		esac
-		tmp="$(mktemp "$config_dir/config.json.XXXXXX")"
-		jq --argjson value "$value" \
-			'.prefs.user.hideFlowBarPermanently = $value' "$config_file" > "$tmp"
-		mv "$tmp" "$config_file"
-		chmod 0600 "$config_file"
-		printf 'Flow Bar: %s. Reinicia Wispr Flow.\n' "${2}"
-		;;
-	check)
-		have_jq
-		if [[ -f $config_file ]] && jq -e '
-			[.prefs.user.shortcuts // {} | to_entries[] |
-				select(.value == "ptt" and (.key | test("^-?[0-9]+(\\+-?[0-9]+)+$")))] as $keys |
-			($keys[0].key | split("+") | map(tonumber)) as $codes |
-			($keys | length) == 1 and
-			(.prefs.cache.splitKeybinds // [] | any(.value == "ptt" and .shortcut == $codes))
-		' "$config_file" >/dev/null; then
-			key="$(ptt_shortcut)"
-			printf '[PASS] Atajo PTT Linux: %s\n' "$(shortcut_label "$key")"
-		else
-			printf '[FAIL] Atajo PTT no es valido para Linux; ejecuta wispr-flow --fix-shortcut\n'
-			exit 1
-		fi
-		;;
 	hyprland-rules)
 		configure_hyprland_rules "${2:-}"
 		;;
@@ -381,7 +253,7 @@ case "${1:-}" in
 		configure_autostart "${2:-}"
 		;;
 	*)
-		printf 'Uso: wispr-flow-configure bootstrap|fix-shortcut|flow-bar on|off|check|hyprland-rules on|off|autostart on|off|status\n' >&2
+		printf 'Uso: wispr-flow-configure hyprland-rules on|off|check|autostart on|off|status\n' >&2
 		exit 2
 		;;
 esac

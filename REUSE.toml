@@ -9,20 +9,22 @@ path = [
   "uninstall.sh",
   "scripts/**",
   "tests/**",
-  "patches/linux-runtime-fixes.sh",
-  "patches/helper-env-fallback.sh",
   "packaging/**",
 ]
 precedence = "override"
-SPDX-FileCopyrightText = "2026 Albert Alvarez Estelles <114157589+kukapu@users.noreply.github.com>"
+SPDX-FileCopyrightText = [
+  "2026 Albert Alvarez Estelles <114157589+kukapu@users.noreply.github.com>",
+  "2026 torturado <73028283+torturado@users.noreply.github.com>",
+]
 SPDX-License-Identifier = "0BSD"
 
 [[annotations]]
 path = [
-  "assets/UNLICENSE",
-  "assets/wispr-flow-linux-helper-x86_64",
-  "patches/helper/**",
+  ".github/**",
+  "docs/**",
+  "runtime/**",
+  "sources.env",
 ]
 precedence = "override"
-SPDX-FileCopyrightText = "The wispr-flow-linux helper contributors"
-SPDX-License-Identifier = "Unlicense"
+SPDX-FileCopyrightText = "2026 torturado <73028283+torturado@users.noreply.github.com>"
+SPDX-License-Identifier = "0BSD"

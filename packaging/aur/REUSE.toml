@@ -4,10 +4,22 @@ version = 1
 path = [
   ".SRCINFO",
   "PKGBUILD",
-  "wispr-flow-hyprland.install",
+  "whsprflow-arch.install",
   "wispr-flow.desktop",
-  "70-wispr-flow-input.rules",
+  "assemble-app.sh",
+  "patch-bundle.py",
+  "main.cjs",
+  "platform.cjs",
+  "helper.cjs",
+  "helper-launcher",
+  "x11-input.c",
+  "wayland-shortcuts.c",
+  "wispr-flow",
+  "wispr-flow-configure",
 ]
 precedence = "override"
-SPDX-FileCopyrightText = "2026 Albert Alvarez Estelles <114157589+kukapu@users.noreply.github.com>"
+SPDX-FileCopyrightText = [
+  "2026 Albert Alvarez Estelles <114157589+kukapu@users.noreply.github.com>",
+  "2026 torturado <73028283+torturado@users.noreply.github.com>",
+]
 SPDX-License-Identifier = "0BSD"

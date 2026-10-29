@@ -3,38 +3,32 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-readonly APP_VERSION='1.6.957'
-readonly ELECTRON_VERSION='42.3.0'
-readonly PORT_COMMIT='6fb43cd809f8319a9e05da4b4e7a2d3264c126ab'
-readonly HELPER_COMMIT='fa93fcf31d9ee7a9591a8dce1852f815d1b0dec5'
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=sources.env
+source "$script_dir/sources.env"
+
+readonly APP_VERSION="$WISPR_VERSION"
 readonly NUPKG_NAME="WisprFlow-${APP_VERSION}-full.nupkg"
 readonly NUPKG_URL="https://dl.wisprflow.com/wispr-flow/win32/x64/${NUPKG_NAME}"
-readonly NUPKG_SHA256='1b6875eb829283bae219c4e99089bee06485842d89a4a389cdc5420cf6498e28'
 readonly ELECTRON_NAME="electron-v${ELECTRON_VERSION}-linux-x64.zip"
 readonly ELECTRON_URL="https://github.com/electron/electron/releases/download/v${ELECTRON_VERSION}/${ELECTRON_NAME}"
-readonly ELECTRON_SHA256='487a667ca6a734b958c16cff1df74d9d44d2c18a6cccdb4dd51f6301a356c420'
-readonly HELPER_NAME="wispr-flow-linux-helper-${HELPER_COMMIT}-arch-fixes-x86_64"
-readonly HELPER_SHA256='5f069506ccf51964f05ba6b06b7a1bfbb42cd2a5d64437c965abba628c4b45b0'
 readonly INSTALL_MARKER='.whsprflow-arch-install'
 readonly INSTALL_MARKER_VALUE='whsprflow-arch-v1'
 readonly SQLITE_NAME='node_sqlite3-x86_64.node'
 readonly SQLITE_URL="https://github.com/wispr-flow-linux/native-modules/releases/download/native-v1/${SQLITE_NAME}"
-readonly SQLITE_SHA256='c9bd0419f77efb3b5d3a691fda04e265f740ad8dc195f0b56003cdeac92e9a34'
 
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/whsprflow-arch"
 system_install=true
 system_setup=true
 custom_install_root=false
 [[ -n ${WISPR_FLOW_INSTALL_ROOT:-} ]] && custom_install_root=true
-install_user="$(id -un)"
 
 usage() {
 	cat <<'EOF'
 Uso: ./install.sh [--user] [--no-system-setup]
 
   --user             Instala la aplicacion en ~/.local/share (sin sandbox SUID).
-  --no-system-setup  No instala paquetes, reglas udev ni permisos de entrada.
+  --no-system-setup  No instala paquetes de Arch.
   -h, --help         Muestra esta ayuda.
 EOF
 }
@@ -130,11 +124,12 @@ fi
 if $system_setup; then
 	info 'Instalando dependencias de Arch'
 	sudo pacman -S --needed \
-		acl alsa-lib asar at-spi2-core curl desktop-file-utils git gtk3 jq libpulse \
-		libsecret nodejs nss perl python unzip wl-clipboard xdg-utils xorg-xwayland
+		alsa-lib asar at-spi2-core curl desktop-file-utils gcc glib2 gtk3 jq libpulse \
+		libsecret libx11 libxtst nodejs nss pkgconf python unzip wl-clipboard wtype \
+		xdg-desktop-portal-hyprland xdg-utils
 fi
 
-for cmd in asar curl file git jq node perl python3 sha256sum unzip xdg-mime; do
+for cmd in asar cc curl file jq node pkg-config python3 sha256sum unzip wl-copy wtype xdg-mime; do
 	have "$cmd" || die "Falta '$cmd'. Instala las dependencias o no uses --no-system-setup."
 done
 [[ -x /usr/bin/asar ]] \
@@ -146,7 +141,6 @@ trap 'rm -rf "$work_dir"' EXIT
 
 nupkg="$cache_dir/$NUPKG_NAME"
 electron_zip="$cache_dir/$ELECTRON_NAME"
-helper_bin="$script_dir/assets/wispr-flow-linux-helper-x86_64"
 sqlite_bin="$cache_dir/$SQLITE_NAME"
 
 info 'Descargando y verificando artefactos'
@@ -154,26 +148,12 @@ download "$NUPKG_URL" "$nupkg" "$NUPKG_SHA256"
 download "$ELECTRON_URL" "$electron_zip" "$ELECTRON_SHA256"
 download "$SQLITE_URL" "$sqlite_bin" "$SQLITE_SHA256"
 
-sha_ok "$helper_bin" "$HELPER_SHA256" \
-	|| die 'El helper Linux parcheado incluido no coincide con su SHA-256 fijado.'
-file "$helper_bin" | grep -q 'ELF 64-bit.*x86-64' \
-	|| die 'El helper incluido no es un ELF Linux x86_64.'
-printf 'Verificado %s (commit %s, SHA-256 correcto)\n' "$HELPER_NAME" "$HELPER_COMMIT"
-
-info 'Obteniendo el port Linux fijado por commit'
-git clone --quiet --no-checkout https://github.com/wispr-flow-linux/wispr-flow-linux.git "$work_dir/port"
-git -C "$work_dir/port" checkout --quiet "$PORT_COMMIT"
-[[ $(git -C "$work_dir/port" rev-parse HEAD) == "$PORT_COMMIT" ]] \
-	|| die 'El checkout del port no coincide con el commit fijado.'
-
 info 'Ensamblando el runtime Linux aislado'
 "$script_dir/scripts/assemble-app.sh" \
 	--version "$APP_VERSION" \
 	--nupkg "$nupkg" \
 	--electron-zip "$electron_zip" \
 	--sqlite "$sqlite_bin" \
-	--helper "$helper_bin" \
-	--port-dir "$work_dir/port" \
 	--output-dir "$work_dir/runtime" \
 	--asar-bin /usr/bin/asar
 
@@ -244,50 +224,14 @@ xdg-mime default wispr-flow.desktop x-scheme-handler/wispr-flow
 [[ $(xdg-mime query default x-scheme-handler/wispr-flow) == wispr-flow.desktop ]] \
 	|| die 'No se pudo registrar el callback wispr-flow:.'
 
-hide_bar=false
-desktop_name="${XDG_CURRENT_DESKTOP:-}"
-[[ ${desktop_name,,} == *hyprland* ]] && hide_bar=true
-configure_args=(bootstrap)
-$hide_bar && configure_args+=(--hide-flow-bar)
-"$configurer_target" "${configure_args[@]}"
-
-if $system_setup; then
-	info 'Configurando entrada global para Wayland'
-	rule_tmp="$work_dir/70-wispr-flow-input.rules"
-	cat > "$rule_tmp" <<'EOF'
-# Wispr Flow Linux helper: injection plus push-to-talk on the active seat.
-KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess", GROUP="input", MODE="0660"
-SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess", GROUP="input", MODE="0660"
-EOF
-	sudo install -D -m 0644 "$rule_tmp" /usr/lib/udev/rules.d/70-wispr-flow-input.rules
-	sudo modprobe uinput
-	sudo udevadm control --reload-rules
-	sudo udevadm trigger --subsystem-match=misc --sysname-match=uinput || true
-	sudo udevadm trigger --subsystem-match=input || true
-	if ! id -nG "$install_user" | tr ' ' '\n' | grep -qx input; then
-		sudo usermod -aG input "$install_user"
-		sudo install -d -m 0755 /var/lib/whsprflow-arch
-		sudo touch "/var/lib/whsprflow-arch/input-group-added-$install_user"
-		printf 'Se ha anadido %s al grupo input; cierra sesion al terminar.\n' "$install_user"
-	fi
-	[[ -e /dev/uinput ]] && sudo setfacl -m "u:${install_user}:rw" /dev/uinput || true
-	for event in /dev/input/event*; do
-		[[ -e $event ]] || continue
-		if udevadm info --query=property --name="$event" 2>/dev/null \
-			| grep -q '^ID_INPUT_KEYBOARD=1$'; then
-			sudo setfacl -m "u:${install_user}:r" "$event" || true
-		fi
-	done
-fi
-
 info 'Instalacion terminada'
 printf 'Version:      %s\n' "$APP_VERSION"
 printf 'Tipo:         %s\n' "$package_type"
 printf 'Ejecutable:   %s\n' "$bin_target"
 printf 'Diagnostico:  wispr-flow --doctor\n'
 printf 'Inicio:       wispr-flow\n'
-if $hide_bar; then
+desktop_name="${XDG_CURRENT_DESKTOP:-}"
+if [[ ${desktop_name,,} == *hyprland* ]]; then
 	"$configurer_target" hyprland-rules on
-	printf 'Hyprland:     Hub flotante centrado; indicador de grabacion transitorio (Wayland nativo).\n'
+	printf 'Hyprland:     Hub flotante y centrado.\n'
 fi
-printf '\nSi el diagnostico no puede leer /dev/input, cierra sesion y vuelve a entrar.\n'
