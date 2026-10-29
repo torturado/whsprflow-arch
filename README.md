@@ -199,8 +199,13 @@ namespaces del kernel.
 
 - El indicador de dictado no admite clics en Wayland: deja pasar el raton para
   no bloquear el centro de la pantalla.
-- No hay lectura del campo de texto por AT-SPI, ni audio del sistema o de
-  reuniones; consulta `docs/helper-contract.md`.
+- La musica se puede pausar desde Ajustes > Experimental o silenciar desde
+  Ajustes > Sistema mientras dictas. Las llamadas identificadas con rol de
+  comunicacion no se silencian y el audio se restaura al terminar el dictado.
+- AT-SPI aporta el contexto y la seleccion del campo enfocado cuando la app lo
+  expone; Chromium y Electron pueden requerir accesibilidad activada por proceso.
+  No se captura audio del sistema ni de reuniones. Consulta
+  `docs/helper-contract.md`.
 - En GNOME o KDE el pegado puede no funcionar, porque dependen del protocolo de
   teclado virtual.
 

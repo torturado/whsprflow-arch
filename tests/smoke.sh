@@ -28,7 +28,8 @@ for script in "$root/install.sh" "$root/uninstall.sh" "$root/bin/wispr-flow" \
 	bash -n "$script"
 done
 for module in "$root/runtime/main.cjs" "$root/runtime/platform.cjs" \
-	"$root/runtime/helper.cjs" "$root/tests/inspect-main.mjs"; do
+	"$root/runtime/helper.cjs" "$root/runtime/media.cjs" \
+	"$root/tests/inspect-main.mjs"; do
 	node --check "$module"
 done
 python3 -m py_compile "$root/scripts/patch-bundle.py" "$root/scripts/aur-package.py" \
@@ -104,7 +105,7 @@ cmp "$root/LICENSE" "$aur_dir/LICENSES/0BSD.txt"
 
 python3 "$root/scripts/aur-package.py" stage "$tmp/aur"
 for name in PKGBUILD .SRCINFO whsprflow-arch.install assemble-app.sh patch-bundle.py \
-	platform.cjs wayland-shortcuts.c wispr-flow LICENSE; do
+	platform.cjs wayland-shortcuts.c atspi-text.c media.cjs wispr-flow LICENSE; do
 	[[ -f $tmp/aur/$name ]]
 done
 

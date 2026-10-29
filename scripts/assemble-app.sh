@@ -115,7 +115,7 @@ nupkg="$(canonical_file "$nupkg" 'El NUPKG')"
 electron_zip="$(canonical_file "$electron_zip" 'El ZIP de Electron')"
 sqlite_bin="$(canonical_file "$sqlite_bin" 'El modulo SQLite')"
 for support_file in main.cjs platform.cjs helper.cjs helper-launcher \
-	x11-input.c wayland-shortcuts.c; do
+	x11-input.c wayland-shortcuts.c atspi-text.c media.cjs; do
 	[[ -f $script_dir/runtime/$support_file ]] \
 		|| die "Falta runtime/$support_file."
 done
@@ -191,7 +191,8 @@ install -m 0755 "$sqlite_bin" "$native_dir/node_sqlite3.node"
 	|| die 'El modulo SQLite no conserva la cabecera ELF esperada.'
 rm -f "$work_dir/app/.webpack/main/native_modules/lib"/crypt32-*.node
 
-for script in "$main_bundle" "$work_dir/app/linux-main.cjs" "$work_dir/app/linux-platform.cjs"; do
+for script in "$main_bundle" "$work_dir/app/linux-main.cjs" \
+	"$work_dir/app/linux-platform.cjs" "$script_dir/runtime/media.cjs"; do
 	node --check "$script"
 done
 for renderer in "$work_dir"/app/.webpack/renderer/*/index.js; do
@@ -216,6 +217,7 @@ fi
 
 info 'Compilando los helpers nativos Linux'
 install -m 0644 "$script_dir/runtime/helper.cjs" "$resources_dst/linux-helper.cjs"
+install -m 0644 "$script_dir/runtime/media.cjs" "$resources_dst/linux-media.cjs"
 install -m 0755 "$script_dir/runtime/helper-launcher" "$resources_dst/linux-helper-launcher"
 mkdir -p "$resources_dst/bin"
 cc -O2 -Wall -Wextra -Werror "$script_dir/runtime/x11-input.c" \
@@ -223,6 +225,9 @@ cc -O2 -Wall -Wextra -Werror "$script_dir/runtime/x11-input.c" \
 IFS=' ' read -ra gio_flags <<< "$(pkg-config --cflags --libs gio-2.0)"
 cc -O2 -Wall -Wextra -Werror "$script_dir/runtime/wayland-shortcuts.c" \
 	-o "$resources_dst/bin/linux-wayland-shortcuts" "${gio_flags[@]}"
+IFS=' ' read -ra atspi_flags <<< "$(pkg-config --cflags --libs atspi-2 gobject-2.0 x11)"
+cc -O2 -Wall -Wextra -Werror "$script_dir/runtime/atspi-text.c" \
+	-o "$resources_dst/bin/linux-atspi-text" "${atspi_flags[@]}"
 
 mv "$work_dir/runtime/electron" "$work_dir/runtime/wispr-flow"
 chmod 0755 "$work_dir/runtime/wispr-flow"
@@ -235,9 +240,11 @@ for runtime_file in \
 	"$resources_dst/app.asar" \
 	"$resources_dst/app.asar.unpacked/.webpack/main/native_modules/build/Release/node_sqlite3.node" \
 	"$resources_dst/linux-helper.cjs" \
+	"$resources_dst/linux-media.cjs" \
 	"$resources_dst/linux-helper-launcher" \
 	"$resources_dst/bin/linux-x11-input" \
 	"$resources_dst/bin/linux-wayland-shortcuts" \
+	"$resources_dst/bin/linux-atspi-text" \
 	"$work_dir/runtime/app-version"
 do
 	[[ -f $runtime_file ]] || die "El runtime final esta incompleto: $runtime_file"

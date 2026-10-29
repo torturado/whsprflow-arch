@@ -10,6 +10,10 @@ set -Eeuo pipefail
 
 runtime="$(realpath -e -- "${1:?Uso: runtime-smoke.sh RUNTIME_DIR}")"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+[[ -r $runtime/resources/linux-media.cjs ]] || {
+	printf 'FAIL: falta resources/linux-media.cjs\n' >&2
+	exit 1
+}
 tmp="$(mktemp -d)"
 xvfb_pid=''
 app_pid=''

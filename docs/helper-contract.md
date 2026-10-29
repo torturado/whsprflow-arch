@@ -335,16 +335,16 @@ la app usa el default o registra el fallo).
 | StartAllIntervals / StopAllIntervals | `startHelperIntervalsRequest` / `stopHelperIntervalsRequest` (estado activo o suspendido del sistema) | `ACK` → `false`; 10 s | sí | sí | stub: casos `StartAllIntervals` y `StopAllIntervals` | stub (ACK) |
 | HelperAppShutdown | `sendHelperShutdownRequest` (salida) | `ACK` | sí | sí | impl: caso `HelperAppShutdown` | impl :279 |
 | CheckStaleKeys | servicio de teclado: limpieza de teclas «pegadas» (`CheckStaleKeys:{payload:{keycodes:e}}},500)`) | `StaleKeysResponse`; 500 ms; si falla, se conservan las teclas | sí | sí | impl: caso `CheckStaleKeys` (set `pressed`) | impl :260 (EVIOCGKEY/QueryKeymap) |
-| DictationStart | inicio de dictado (`sendHelperRequest)("DictationStart",{includeOffscreen`) | fire-and-forget. **En Windows dispara el sonido de inicio, el silencio de medios, TextBoxInfo y AppContext (inferido)** | sí | sí | impl parcial: caso `DictationStart` emite `AppInfoUpdate` y el sonido si está habilitado | stub (ACK) |
+| DictationStart | inicio de dictado (`sendHelperRequest)("DictationStart",{includeOffscreen`) | fire-and-forget. **En Windows dispara el sonido de inicio, el silencio de medios y el push `TextBoxInfo`** | sí | sí | impl: caso `DictationStart` emite `AppInfoUpdate`, `TextBoxInfo`, sonido si está habilitado y refresco de medios | stub (ACK) |
 | RecordingStarted | renderer confirma que el micro está activo (`sendHelperRequest)("RecordingStarted")`) | fire-and-forget | sí | sí | stub: caso `RecordingStarted` | stub |
-| DictationStop | fin (`Ue(I._W.Stopping)…sendHelperRequest)("DictationStop")`) y descarte (`currentTranscriptionTask.abort()),(0,G.sendHelperRequest)("DictationStop")`) | fire-and-forget. **En Windows: restaurar audio y sonido de fin (inferido)** | sí | sí | impl parcial: caso `DictationStop` emite el sonido si está habilitado; no silencia medios | stub |
+| DictationStop | fin (`Ue(I._W.Stopping)…sendHelperRequest)("DictationStop")`) y descarte (`currentTranscriptionTask.abort()),(0,G.sendHelperRequest)("DictationStop")`) | fire-and-forget. **En Windows: restaurar audio y sonido de fin (inferido)** | sí | sí | impl: caso `DictationStop` restaura medios y emite el sonido si está habilitado | stub |
 | PasteText | `pasteTextAndRelaunchHelperIfNeeded` (12 sitios: dictado, Polish, extensiones) | cualquier respuesta; con `propagateError`, un fallo solo se registra en el log. **La app espera además un evento `PasteOutcome`** (§3) | sí | sí | impl: caso `PasteText`; `paste()` emite `PasteOutcome` | impl :161, **sin `PasteOutcome`**. kukapu histórico: Ctrl+Shift+V en terminales Hyprland |
 | CancelPaste | cancelar el pegado con renderizado diferido del portapapeles (`[CancelPaste] Sending CancelPaste`) | fire-and-forget | sí | sí | stub: caso `CancelPaste` (A no usa renderizado diferido) | stub |
 | SimulateKeyPress | 13 sitios: Enter tras pegar («press enter», stacked messages, anillo BLE, EnterRebind), ↑/← para mover el cursor tras pegar, Backspace (Polish en Slack), Ctrl+Z, Ctrl+A y Ctrl+Shift+Home (Polish), y reenvío desde el renderer | fire-and-forget | sí | sí | impl: caso `SimulateKeyPress` (`simulateKey()`, wtype/X11) | impl :172 (uinput/XTEST) |
 | GetActiveAppInfo | 12 sitios: lista de bloqueo al iniciar y al pegar (`Deny-list start gate`, `Deny-list paste gate`), snooze de la burbuja, reuniones | `ActiveAppInfo` → `{appName:"unknown",bundleId:"",url:""}`; **300 ms** | sí | sí | impl: caso `GetActiveAppInfo` (`activeApp()` Hyprland/X11; `url:""`) | impl :189 (X11 `_NET_*`, KWin, extensión GNOME o AT-SPI; `url:""`) |
 | GetAppInfo | extensiones `getAppInfo`, post-onboarding (`(0,G.getAppInfo)().then(e=>{const t=e.bundleId`) | `AppInfo` → todo `"unknown"` | sí | sí | impl: caso `GetAppInfo` | impl :193 |
-| GetTextBoxInfo | extensiones `pasteText` (**si `couldNotGetTextBoxInfo\|\|!isEditable`, no se pega y se muestra la notificación de «void dictation»**), extensiones `getTextBoxInfo`, Polish (texto corto, editable) | `TextBoxInfo` → `{couldNotGetTextBoxInfo:true,isEditable:false,…""}` | sí | sí | stub: caso `GetTextBoxInfo` (`couldNotGetTextBoxInfo`) | stub (ACK → default) |
-| GetSelectedTextViaCopy | Polish/comandos sobre la selección (`getSelectedTextViaCopy)(l.Zd.Slack)`) y búsqueda por voz con la selección (`No selected text, trying to get it via copy`) | `SelectedTextViaCopy` → selección vacía | sí | sí | **ausente** | impl :217 (AT-SPI `atspi_sel.rs`, si no copy-probe; ignora `copyMode`) |
+| GetTextBoxInfo | extensiones `pasteText` (**si `couldNotGetTextBoxInfo\|\|!isEditable`, no se pega y se muestra la notificación de «void dictation»**), extensiones `getTextBoxInfo`, Polish (texto corto, editable) | `TextBoxInfo` → `{accessibilityIsFunctioning,couldNotGetTextBoxInfo,isEditable,contents,beforeText,afterText,selectedText}` | sí | sí | impl: AT-SPI, condicionado por `prefs.user.useAxContext` | stub (ACK → default) |
+| GetSelectedTextViaCopy | Polish/comandos sobre la selección (`getSelectedTextViaCopy)(l.Zd.Slack)`) y búsqueda por voz con la selección (`No selected text, trying to get it via copy`) | `SelectedTextViaCopy` → `{afterText,beforeText,contents,selectedText}`; request `copyMode` opcional (`"slack"`) | sí | sí | impl: selección AT-SPI de la app enfocada; sin copy-probe | impl :217 (AT-SPI `atspi_sel.rs`, sin copy-probe) |
 | SetFocusChangeDetectorState | sólo cuando una extensión se suscribe a cambios de campo (`subscribeTextBoxChange`) | fire-and-forget | sí (sólo con extensiones) | sí | ausente | impl :244 (activa la emisión de `AppInfoUpdate`) |
 | GetDeviceInfo | analítica (fabricante y modelo) tras cada (re)lanzamiento del helper | `DeviceInfo` → `{status:"pending"}`; hasta 6 sondeos y luego `error` | sí | sí | impl: caso `GetDeviceInfo` (`status:"partial"`) | stub (ACK → 6 sondeos → error) |
 | GetHardwareInfo | promo de ratón (`connectedMice`), log de dispositivos de audio; clamshell sólo en macOS | `HardwareInfo` → `{isClamshellMode:false,hasAppleFnKey:true}` | sí | sí | stub: caso `GetHardwareInfo` | stub (ACK → default `hasAppleFnKey:true`, que sólo se lee en macOS) |
@@ -379,17 +379,18 @@ un tipo helper→app. A no implementa `StoreFocusedAppAndElement` ni
 
 | Helper | impl | stub | ausente |
 |---|---|---|---|
-| A | 14 (incluye dos parciales) | 11 | 28 |
+| A | 16 (incluye dos parciales) | 10 | 27 |
 | B | 11 | 42 (todo `ACK`) | 0 |
 | kukapu histórico (B parcheado) | 11 | 42 | 0 |
 | Windows (referencia, handler con nombre) | 37 | — | 16 sin handler con nombre (en su mayoría solo macOS, inferido) |
 
 - **A impl**: IsReady, UpdateShortcuts, CheckStaleKeys, DictationStart (parcial),
-  DictationStop (parcial: sonido), PasteText, SimulateKeyPress, GetActiveAppInfo,
-  GetAppInfo, GetDeviceInfo, GetMicrophonePrivacyStatus, GetAccessibilityStatus,
-  RequestAccessibilityPermission y HelperAppShutdown.
+  DictationStop (parcial: medios y sonido), PasteText, SimulateKeyPress, GetActiveAppInfo,
+  GetAppInfo, GetTextBoxInfo, GetSelectedTextViaCopy, GetDeviceInfo,
+  GetMicrophonePrivacyStatus, GetAccessibilityStatus, RequestAccessibilityPermission
+  y HelperAppShutdown.
 - **A stub**: UpdateFeatureFlags, StartAccessibilityServices, StartAllIntervals,
-  StopAllIntervals, RecordingStarted, CancelPaste, GetTextBoxInfo, GetHardwareInfo,
+  StopAllIntervals, RecordingStarted, CancelPaste, GetHardwareInfo,
   GetMicrophoneHolders, SetMicrophoneHoldersMonitor y GetSystemAudioStatus.
 - **B impl**: IsReady, PasteText, SimulateKeyPress, GetActiveAppInfo, GetAppInfo,
   GetRunningApps, GetSelectedTextViaCopy, GetAccessibilityStatus,
@@ -400,10 +401,9 @@ un tipo helper→app. A no implementa `StoreFocusedAppAndElement` ni
 De los 53 tipos, los que el bundle sin parchear puede enviar en Linux son unos 29:
 las filas con «¿Linux?» = sí, parcial o raro. Varios dependen de extensiones, flags o
 errores del micrófono. Los demás quedan bloqueados por las puertas `darwin`/`win32`
-(en parte inferido). Por eso que A responda con error a 28 tipos apenas se nota en
-el uso real: las excepciones visibles son `GetSelectedTextViaCopy`, `SetFocusMode`,
-los paneles flotantes de las extensiones y el BLE (estos tres últimos son solo de
-macOS también en Windows).
+(en parte inferido). Por eso que A responda con error a 27 tipos apenas se nota en
+el uso real: las excepciones visibles son `SetFocusMode`, los paneles flotantes de
+las extensiones y el BLE (estos tres últimos son solo de macOS también en Windows).
 
 ### 2.3 Validación de formas contra el esquema (`schema_validate.py`)
 
@@ -412,6 +412,9 @@ Se validaron todas las respuestas y eventos que emiten A y B:
 - **A**: todos válidos, `HelperAPIError{type:"SOME_ERROR_TYPES"}` y los eventos de
   sonido con cuerpo booleano `true` incluidos. El objeto `{payload:true}` no es válido
   para esos eventos.
+- Las respuestas `TextBoxInfo` y `SelectedTextViaCopy`, el evento `TextBoxInfo` y las
+  variantes de request de `GetSelectedTextViaCopy` con y sin `copyMode` pasaron
+  `schema_validate.py` contra los bundles 1.6.1209 y 1.6.1297.
 - **B**: todos válidos **excepto `HelperAPIError`**. `proto.rs:152–157` emite
   `"type": ""`, que no pertenece al enum `HelperAPIErrorType`, y la app descarta el
   mensaje. Consecuencia: cuando B falla un `PasteText`, un `SimulateKeyPress` o un
@@ -431,7 +434,7 @@ Windows tiene un `Send<Tipo>Request` explícito (**sí**), sólo el tipo en su m
 
 | # | Tipo | Qué hace la app (comportamiento visible) | Win | A | B | kukapu histórico |
 |---|---|---|---|---|---|---|
-| 1 | TextBoxInfo | Fija `textboxContents` del dictado en curso: before, after, selected, contents y editable. **Se envía al ASR como `before_text`/`after_text`/`selected_text`**; también decide los espacios en los bordes, la firma de email y la corrección de la afinidad del caret, y se retransmite a las extensiones | sí | ausente | ausente | ausente |
+| 1 | TextBoxInfo | Fija `textboxContents` del dictado en curso: before, after, selected, contents y editable. **Se envía al ASR como `before_text`/`after_text`/`selected_text`**; también decide los espacios en los bordes, la firma de email y la corrección de la afinidad del caret, y se retransmite a las extensiones | sí | impl: push tras `AppInfoUpdate` en `DictationStart`, con contexto AT-SPI del campo enfocado y editable | ausente | ausente |
 | 2 | KeypressEvent | Alimenta el servicio de teclado: PTT, manos libres, todos los atajos y el grabador de atajos | sí | impl: `emitKeys()` para atajos registrados y listener `before-input-event` de `install()` durante grabación/tecla pulsada | impl `capture/mod.rs:82–95` (todas las teclas por evdev/XInput2) | = B |
 | 3 | AppInfoUpdate | App, bundle y URL en primer plano. **Es la única fuente de `appName`/`appBundleID` del dictado** (`M.appName=""` en el reset); determina `appType` (estilo por tipo de app, formato Email/Slack, contexto IDE) y lo propaga al hub, al status y a gRPC `updateAppInfo` | sí | impl: `handle()`, caso `DictationStart` (sin URL) | impl condicionado: `atspi_app.rs:115`, `kwin.rs:96`, `gnome.rs:103`, **sólo tras `SetFocusChangeDetectorState{active:true}`** (estado inicial `false`: `atspi_app.rs:170`, `kwin.rs:238`, `gnome.rs:173`) | = B |
 | 4 | PlayDictationStartSound | El hub reproduce el sonido de inicio si `enableSounds` | sí | impl: `playSound()` desde el caso `DictationStart`, cuerpo `true` sólo si `prefs.user.enableSounds !== false` | ausente | emulado en el main de kukapu en 1.6.957 (`linux-runtime-fixes.sh:156–175`); **no aplica a 1.6.1264** |
@@ -440,7 +443,7 @@ Windows tiene un `Send<Tipo>Request` explícito (**sí**), sólo el tipo en su m
 | 7 | DictatedTextVerification | Verificación de la inserción (telemetría) | sí | ausente | ausente | ausente |
 | 8 | DockInfoUpdate | Visibilidad del Dock → recolocación (macOS) | modelo | ausente | ausente | ausente |
 | 9 | HardwareInfoUpdate | Clamshell y ratones conectados (promo de ratón, avisos de AirPods) | sí | ausente | ausente | ausente |
-| 10 | IsMediaPlayingUpdate | `media:isPlaying` → `isMediaPausable` en el hub: pausar o silenciar la música al dictar (inferido) | sí | ausente | ausente | ausente |
+| 10 | IsMediaPlayingUpdate | `media:isPlaying` → `isMediaPausable` en el hub: informa si hay reproducción y si algún reproductor permite pausa | sí | impl: `runtime/media.cjs` consulta MPRIS durante el dictado con control multimedia activo; refresca al iniciar y restaurar | ausente | ausente |
 | 11 | SuggestSelectTextbox | Si no hubo `PasteOutcome` correcto, muestra la notificación de pegado fallido con el texto | modelo | ausente | ausente | ausente |
 | 12 | AudioCodecChanged | Notificación «SuggestWiredMic» (auricular BT en HFP) | sí | ausente | ausente | ausente |
 | 13 | AppContextUpdate | `nearestTexts`, `conversationId` y `elementDescription`: contexto AX para el ASR | sí | ausente | ausente | ausente |
@@ -473,7 +476,7 @@ Windows tiene un `Send<Tipo>Request` explícito (**sí**), sólo el tipo en su m
 
 | Helper | impl | emulado en el main | ausente |
 |---|---|---|---|
-| A | 5 (KeypressEvent, AppInfoUpdate al recibir DictationStart, PasteOutcome y los dos sonidos cuando están habilitados) | 0 | 43 |
+| A | 8 (KeypressEvent, AppInfoUpdate, TextBoxInfo al recibir DictationStart, PasteOutcome, los dos sonidos cuando están habilitados e IsMediaPlayingUpdate) | 0 | 40 |
 | B | 2 (KeypressEvent, AppInfoUpdate condicionado) | 0 | 46 |
 | kukapu histórico | 2 (de B) | 2 sonidos en 1.6.957; **0 en 1.6.1264** | 46 |
 | Windows (referencia) | 26 con emisor explícito | — | — |
@@ -501,29 +504,45 @@ tampoco las implementa (inferido, §1.5).
      `prefs.user.enableSounds !== false`. El cuerpo de cada evento es el booleano
      `true`, como exige el esquema; la forma `{payload:true}` se rechaza. La app
      reproduce ambos sonidos sin necesitar un parche de bundle.
-   - *Subhueco abierto*: A todavía no silencia las otras sesiones de audio al iniciar
-     el dictado. Ese comportamiento del helper de Windows se infiere de sus símbolos
-     y logs (§1.5); sigue pendiente junto con el punto 7 de §4.1.
+   - *Subhueco resuelto en A*: el watcher de medios silencia streams ajenos a Flow
+     cuando `shouldMuteAudio` está activo y pausa los reproductores MPRIS cuando
+     `shouldPauseAudio` está activo. Omite streams de comunicación y restaura los
+     cambios al terminar el dictado o cerrar la app (§4.1, punto 7).
    - *Riesgo*: `DictationStop` también se envía al descartar, por lo que el sonido de
      fin se reproduce al cancelar si los sonidos están habilitados; Windows se
      comporta igual (inferido).
 
-2. **Contexto del campo de texto** (`TextBoxInfo` push y `GetTextBoxInfo`). A stub,
-   B y kukapu histórico default.
-   - *Qué se pierde*: el ASR no recibe el texto anterior, posterior ni seleccionado,
-     lo que empeora la capitalización y los espacios a mitad de frase, el formato de
-     email y la firma. Polish con texto corto no detecta campos editables. Las
-     extensiones que piden `pasteText` **nunca pegan**: siempre muestran la
-     notificación de «void dictation».
-   - *Mecanismo*: AT-SPI2 sobre D-Bus. Buscar el objeto con `State::Focused` y
-     `Editable`, y leer con el interfaz `Text` `GetCaretOffset`, `GetText(0,caret)`,
-     `GetText(caret,-1)` y `GetSelection`. B ya tiene el recorrido acotado en
-     `backend/atspi_sel.rs`. Emitir `TextBoxInfo` al recibir `DictationStart`, como
-     Windows, y responder a `GetTextBoxInfo`. Activar `org.a11y.Status.IsEnabled` para
-     que Chromium, Electron y Firefox expongan el árbol.
-   - *Esfuerzo*: M. *Riesgo*: medio. La cobertura es desigual (terminales, algunas
-     apps Qt y Electron), hay que acotar la latencia, excluir los campos `PASSWORD_TEXT`
-     y respetar `useAxContext`. Es texto que se envía a la nube, igual que en Windows.
+2. **Contexto del campo de texto** (`TextBoxInfo` push y `GetTextBoxInfo`; resuelto
+   en A).
+   - *Contrato*: al recibir `DictationStart`, el helper de Windows envía el evento
+     `TextBoxInfo`; la app lo usa para el contexto del ASR, el espaciado y la
+     elegibilidad de `pasteText`. A envía el mismo evento después de `AppInfoUpdate`
+     y responde además a `GetTextBoxInfo`. El objeto contiene
+     `accessibilityIsFunctioning`, `couldNotGetTextBoxInfo`, `isEditable`, `contents`,
+     `beforeText`, `afterText` y `selectedText`.
+   - *Mecanismo*: `runtime/atspi-text.c` usa libatspi sobre D-Bus. En Hyprland se
+     obtiene el PID de `hyprctl -j activewindow`; en X11, de `_NET_ACTIVE_WINDOW` y
+     `_NET_WM_PID`. El recorrido se limita a 500 objetos y 40 niveles, busca un campo
+     enfocado y editable y lee caret, texto y selección. `beforeText`, `afterText` y
+     `contents` se limitan a 500 caracteres; se rechazan selecciones mayores de 10 000,
+     sin devolver texto parcial. La lectura falla
+     cerrada para roles o atributos de contraseña. En Wayland se comprueba el PID antes y
+     después de la lectura; nunca se lee una selección global que pudiera pertenecer a
+     otra ventana.
+   - *Privacidad y latencia*: el bundle define `useAxContext: true` por defecto en
+     1.6.1209 y 1.6.1297, y la lectura sólo se activa mientras
+     `prefs.user.useAxContext` siga activo. AT-SPI tiene timeout interno de 75 ms y
+     el proceso nativo se mata a los 150 ms;
+     en Hyprland cada comprobación de foco tiene 50 ms. En las pruebas el helper tardó
+     entre 3,7 y 25,1 ms; ante timeout o error se emite la forma «could not get» y el
+     dictado continúa. No se habilita ni persiste ningún ajuste global de accesibilidad.
+   - *Cobertura*: GTK4 expuso texto y selección sin configuración adicional; GTK3 no
+     expuso el árbol en las pruebas, ni con `gail:atk-bridge` y `toolkit-accessibility`.
+     Qt6 requirió `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`. Chromium y Electron requirieron
+     `ACCESSIBILITY_ENABLED=1` junto con `--force-renderer-accessibility`; una opción
+     de lanzamiento explícita puede habilitarlo por proceso. Firefox y `foot` no se
+     pudieron verificar como editores compatibles en este entorno; `foot` no expuso
+     texto AT-SPI. Firefox no estaba instalado.
 
 3. **`PasteOutcome` y el error mal formado en B.** Afecta a B y kukapu; A está
    cubierto.
@@ -551,14 +570,17 @@ tampoco las implementa (inferido, §1.5).
    - *Esfuerzo*: S (app); M (URL). *Riesgo*: bajo (app); medio (URL, por la
      variabilidad entre navegadores).
 
-5. **Texto seleccionado (A).** `GetSelectedTextViaCopy` está ausente.
-   - *Qué se pierde*: Polish y los comandos sobre la selección, y la búsqueda por voz
-     con la selección, reciben una cadena vacía.
-   - *Mecanismo*: AT-SPI `Text.GetSelection`. Como fallback, copy-probe (en Hyprland,
-     `wtype` Ctrl+C + `wl-paste`, restaurando el portapapeles).
-   - *Esfuerzo*: S–M. *Riesgo*: medio. El copy-probe con Ctrl+C en un terminal envía
-     SIGINT, así que hay que usar Ctrl+Shift+C u omitirlo en terminales; además ensucia
-     el historial del portapapeles.
+5. **Texto seleccionado** (`GetSelectedTextViaCopy`; resuelto en A).
+   - *Contrato*: el bundle usa la petición para Polish y comandos sobre la selección;
+     `copyMode` es opcional y su único valor del esquema es `"slack"`. La respuesta
+     `SelectedTextViaCopy` contiene `afterText`, `beforeText`, `contents` y
+     `selectedText`.
+   - *Mecanismo y privacidad*: A lee `Text.GetSelection` en el objeto enfocado de la
+     aplicación enfocada, con el mismo control de PID, exclusión de contraseñas,
+     preferencia `useAxContext` y límite de 150 ms que `GetTextBoxInfo`. No se usa
+     copy-probe: leer directamente la selección evita cambiar el portapapeles y que un
+     gestor de historial conserve texto sensible. Si AT-SPI no entrega una selección,
+     responde con cadenas vacías. No se simulan teclas en terminales.
 
 6. **Captura de teclado incompleta (A) o privilegiada (B).**
    - *Qué se pierde*: A sólo registra atajos globales compatibles; `configureShortcuts()`
@@ -576,15 +598,41 @@ tampoco las implementa (inferido, §1.5).
    - *Esfuerzo*: M. *Riesgo*: medio (conflictos con el Esc de las aplicaciones y
      limpieza si Flow muere).
 
-7. **Silenciar o pausar la música al dictar** (`IsMediaPlayingUpdate` y el silencio
-   que se infiere del helper en Windows).
-   - *Qué se pierde*: la música sigue sonando y entra en la grabación, aunque las
-     preferencias «Mute/Pause music» estén activas.
-   - *Mecanismo*: MPRIS por D-Bus (`playerctl`) para pausar y reanudar y emitir
-     `IsMediaPlayingUpdate`; PipeWire (`pactl set-sink-input-mute` o `wpctl`) para
-     silenciar los streams ajenos a Flow, restaurando al recibir `DictationStop`.
-   - *Esfuerzo*: M. *Riesgo*: medio (restaurar el estado tras un crash y no tocar
-     streams de comunicaciones).
+7. **Silenciar o pausar media al dictar (resuelto en A).**
+   - *Preferencias*: `shouldMuteAudio` tiene por defecto el valor de
+     `process.platform === "win32"` (Windows: activo; Linux y macOS: inactivo);
+     `shouldPauseAudio` es falso en todas las plataformas. «Mute all audio while
+     dictating» aparece en Ajustes > System y «Pause music while dictating» en
+     Ajustes > Experimental. Ninguna fila tiene una puerta por sistema operativo;
+     la página Experimental depende de la elegibilidad de la cuenta. Si ambas
+     preferencias quedan activas, el bundle apaga `shouldMuteAudio`.
+   - *Contrato*: `DictationStart.payload` contiene `includeOffscreen` y
+     `captureMarkerContext` (booleanos opcionales); `DictationStop` es el booleano
+     `true` y también se envía al cancelar. `UpdateFeatureFlags` no incluye opciones
+     de silencio ni pausa. `IsMediaPlayingUpdate.payload` exige
+     `isMediaPlaying` y permite `isKnownMediaPlaying` e `isMediaPausable` opcionales;
+     A envía los tres booleanos. El hub consume el evento `media:isPlaying` y guarda
+     `isMediaPausable`.
+   - *Mecanismo*: `runtime/media.cjs` consulta reproductores MPRIS con `gdbus`, y
+     silencia sink inputs con `pactl` cuando la preferencia correspondiente está
+     activa. Publica la primera instantánea y los cambios de estado; vuelve a
+     publicar al iniciar y restaurar el dictado. No requiere `playerctl` ni paquetes
+     nuevos: `gdbus` viene de `glib2` y `pactl` de `libpulse`.
+   - *Exclusiones y restauración*: omite los streams de Wispr Flow y los que tengan
+     rol `communication`, `phone` o `call`; también omite la pausa MPRIS cuando el
+     reproductor coincide con un stream de comunicación. Sólo restaura streams y
+     reproductores que cambió y cuyo estado siga siendo el que dejó. `DictationStop`
+     (incluida la cancelación), el cierre del helper o la app restauran el estado; si
+     el proceso principal muere, el cierre de su pipe de control activa la misma
+     restauración en el watcher separado. Los fallos transitorios conservan el
+     estado pendiente y se reintentan; un cambio manual observado cede el control
+     al usuario. No se sondean reproductores fuera del dictado, salvo restauraciones
+     pendientes. Las pausas asíncronas se reconcilian durante hasta 10 segundos.
+   - *Verificación*: CI completo en Arch y reproducción en PipeWire-Pulse/MPRIS
+     privados: silencio, pausa, fin del dictado y cierre del pipe principal.
+     Comprobaciones aisladas cubren errores transitorios y cambios manuales.
+   - *Limitación*: la pausa requiere un reproductor MPRIS compatible. El mute cubre
+     streams de reproducción visibles por PulseAudio/PipeWire-Pulse.
 
 8. **Aprendizaje de palabras por ediciones** (`UpdateEditedText`) y verificación de
    la inserción.

@@ -257,12 +257,21 @@ run_doctor() {
 
 	printf 'Wispr Flow %s, Electron %s\n' \
 		"$(< "$app_dir/app-version")" "$(< "$app_dir/version")"
-	for tool in resources/linux-helper.cjs resources/linux-helper-launcher \
-		resources/bin/linux-wayland-shortcuts resources/bin/linux-x11-input; do
+	for tool in resources/linux-helper.cjs resources/linux-media.cjs \
+		resources/linux-helper-launcher \
+		resources/bin/linux-wayland-shortcuts resources/bin/linux-x11-input \
+		resources/bin/linux-atspi-text; do
 		if [[ -r $app_dir/$tool ]]; then
 			pass "Componente Linux presente: $tool"
 		else
 			fail "Falta el componente Linux: $tool"
+		fi
+	done
+	for tool in gdbus pactl; do
+		if command -v "$tool" >/dev/null 2>&1; then
+			pass "$tool disponible para control de musica"
+		else
+			fail "Falta $tool; el control de musica no funcionara"
 		fi
 	done
 

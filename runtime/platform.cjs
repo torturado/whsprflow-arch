@@ -112,6 +112,7 @@ function keycode(input) {
 function install(integration) {
   const resources = process.resourcesPath;
   const x11Input = join(resources, "bin/linux-x11-input");
+  const atspiText = join(resources, "bin/linux-atspi-text");
   const waylandInput = "wtype";
   const waylandClipboard = "wl-copy";
   const waylandShortcuts = join(resources, "bin/linux-wayland-shortcuts");
@@ -132,6 +133,89 @@ function install(integration) {
   };
   const event = (name, payload) =>
     send({ type: "event", name, body: { payload } });
+  let mediaProcess = null;
+  let mediaBuffer = "";
+  let mediaState = null;
+  function startMediaService() {
+    if (mediaProcess) return;
+    let child;
+    try {
+      child = spawn(process.execPath, [join(resources, "linux-media.cjs")], {
+        detached: true,
+        env: {
+          ...process.env,
+          ELECTRON_RUN_AS_NODE: "1",
+          WISPR_FLOW_MEDIA_PARENT_PID: String(process.pid),
+          WISPR_FLOW_MEDIA_BINARY: process.execPath,
+        },
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+    } catch (error) {
+      console.error(`Linux media service failed to start: ${error.message}`);
+      return;
+    }
+    mediaProcess = child;
+    child.unref();
+    child.stdin.on("error", () => {});
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      mediaBuffer += chunk;
+      for (let end; (end = mediaBuffer.indexOf("\n")) !== -1; ) {
+        const line = mediaBuffer.slice(0, end);
+        mediaBuffer = mediaBuffer.slice(end + 1);
+        try {
+          const message = JSON.parse(line);
+          const payload = message.payload;
+          if (
+            message.type === "media-state" &&
+            typeof payload?.isKnownMediaPlaying === "boolean" &&
+            typeof payload?.isMediaPausable === "boolean" &&
+            typeof payload?.isMediaPlaying === "boolean"
+          ) {
+            mediaState = {
+              isKnownMediaPlaying: payload.isKnownMediaPlaying,
+              isMediaPausable: payload.isMediaPausable,
+              isMediaPlaying: payload.isMediaPlaying,
+            };
+            event("IsMediaPlayingUpdate", mediaState);
+          }
+        } catch {
+          console.error("Linux media service sent an invalid event");
+        }
+      }
+    });
+    child.once("error", (error) => {
+      if (mediaProcess === child) mediaProcess = null;
+      console.error(`Linux media service failed: ${error.message}`);
+    });
+    child.once("close", () => {
+      if (mediaProcess === child) mediaProcess = null;
+    });
+  }
+  function sendMediaCommand(command) {
+    if (!mediaProcess?.stdin.writable || mediaProcess.stdin.destroyed) return;
+    mediaProcess.stdin.write(`${JSON.stringify(command)}\n`);
+  }
+  function startMediaForDictation() {
+    const user = integration.getState().prefs?.user;
+    if (user?.shouldMuteAudio !== true && user?.shouldPauseAudio !== true) return;
+    startMediaService();
+    if (mediaState) event("IsMediaPlayingUpdate", mediaState);
+    sendMediaCommand({
+      type: "start",
+      muteAudio: user?.shouldMuteAudio === true,
+      pauseAudio: user?.shouldPauseAudio === true,
+      ownerPid: process.pid,
+    });
+  }
+  function stopMediaForDictation() {
+    sendMediaCommand({ type: "stop" });
+  }
+  function shutdownMediaService() {
+    if (!mediaProcess?.stdin.writable || mediaProcess.stdin.destroyed) return;
+    sendMediaCommand({ type: "shutdown" });
+    mediaProcess.stdin.end();
+  }
   // The Windows helper asks the app to play the dictation cues; the app plays
   // them in the Hub without consulting the sound preference itself. These two
   // messages carry a bare boolean instead of a payload object.
@@ -139,6 +223,7 @@ function install(integration) {
     if (integration.getState().prefs?.user.enableSounds !== false)
       send({ type: "event", name, body: true });
   };
+  app.once("before-quit", shutdownMediaService);
 
   function emitKeys(codes, release) {
     for (const code of release ? [...codes].reverse() : codes) {
@@ -164,6 +249,7 @@ function install(integration) {
         url: "",
         windowTitle: window.title ?? "",
         address: window.address,
+        processId: Number.isSafeInteger(window.pid) ? window.pid : undefined,
       };
     }
     const { stdout } = await execute(x11Input, ["active"], { timeout: 1000 });
@@ -181,6 +267,103 @@ function install(integration) {
     const result = inputQueue.then(operation);
     inputQueue = result.catch(() => {});
     return result;
+  }
+
+  function unavailableTextBoxInfo(accessibilityIsFunctioning = false) {
+    return {
+      accessibilityIsFunctioning,
+      afterText: "",
+      beforeText: "",
+      contents: "",
+      couldNotGetTextBoxInfo: true,
+      isEditable: false,
+      selectedText: "",
+    };
+  }
+
+  function emptySelectedText() {
+    return { afterText: "", beforeText: "", contents: "", selectedText: "" };
+  }
+
+  async function focusedWaylandProcessId() {
+    try {
+      const { stdout } = await execute("hyprctl", ["-j", "activewindow"], {
+        timeout: 50,
+      });
+      const pid = JSON.parse(stdout).pid;
+      return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function readAtspiText(mode, expectedProcessId) {
+    if (!integration.getState().prefs?.user?.useAxContext) return null;
+
+    const isHyprland = Boolean(process.env.HYPRLAND_INSTANCE_SIGNATURE);
+    let processId = expectedProcessId;
+    if (isHyprland && !Number.isSafeInteger(processId))
+      processId = await focusedWaylandProcessId();
+    if (isHyprland && (!Number.isSafeInteger(processId) || processId <= 0))
+      return null;
+
+    const args = [mode];
+    if (isHyprland) args.push(String(processId));
+    const { stdout } = await execute(atspiText, args, {
+      encoding: "utf8",
+      maxBuffer: 256 * 1024,
+      timeout: 150,
+      killSignal: "SIGKILL",
+    });
+    const value = JSON.parse(stdout);
+
+    if (isHyprland && (await focusedWaylandProcessId()) !== processId) return null;
+
+    const stringFields = ["afterText", "beforeText", "contents", "selectedText"];
+    if (stringFields.some((field) => typeof value[field] !== "string")) return null;
+    if (mode === "selection")
+      return {
+        afterText: value.afterText,
+        beforeText: value.beforeText,
+        contents: value.contents,
+        selectedText: value.selectedText,
+      };
+    if (
+      typeof value.accessibilityIsFunctioning !== "boolean" ||
+      typeof value.couldNotGetTextBoxInfo !== "boolean" ||
+      typeof value.isEditable !== "boolean"
+    )
+      return null;
+    return {
+      accessibilityIsFunctioning: value.accessibilityIsFunctioning,
+      afterText: value.afterText,
+      beforeText: value.beforeText,
+      contents: value.contents,
+      couldNotGetTextBoxInfo: value.couldNotGetTextBoxInfo,
+      isEditable: value.isEditable,
+      selectedText: value.selectedText,
+    };
+  }
+
+  async function getTextBoxInfo(expectedProcessId) {
+    try {
+      return (
+        (await readAtspiText("context", expectedProcessId)) ??
+        unavailableTextBoxInfo()
+      );
+    } catch {
+      return unavailableTextBoxInfo();
+    }
+  }
+
+  async function getSelectedText(copyMode) {
+    if (copyMode !== undefined && copyMode !== "slack")
+      return emptySelectedText();
+    try {
+      return (await readAtspiText("selection")) ?? emptySelectedText();
+    } catch {
+      return emptySelectedText();
+    }
   }
 
   // A shortcut service that goes away never reports its key-ups; without
@@ -573,15 +756,12 @@ function install(integration) {
         );
       }
       case "GetTextBoxInfo":
-        return response("TextBoxInfo", {
-          accessibilityIsFunctioning: false,
-          couldNotGetTextBoxInfo: true,
-          isEditable: false,
-          contents: "",
-          beforeText: "",
-          afterText: "",
-          selectedText: "",
-        });
+        return response("TextBoxInfo", await getTextBoxInfo());
+      case "GetSelectedTextViaCopy":
+        return response(
+          "SelectedTextViaCopy",
+          await getSelectedText(payload?.copyMode),
+        );
       case "CheckStaleKeys":
         return response("StaleKeysResponse", {
           staleKeys: payload.keycodes.filter((key) => !pressed.has(key)),
@@ -598,9 +778,11 @@ function install(integration) {
       case "RecordingStarted":
         return { ACK: true };
       case "DictationStop":
+        stopMediaForDictation();
         playSound("PlayDictationStopSound");
         return { ACK: true };
       case "DictationStart": {
+        startMediaForDictation();
         playSound("PlayDictationStartSound");
         const info = await activeApp();
         event("AppInfoUpdate", {
@@ -609,6 +791,7 @@ function install(integration) {
           url: "",
           windowTitle: info.windowTitle,
         });
+        event("TextBoxInfo", await getTextBoxInfo(info.processId));
         return { ACK: true };
       }
       case "PasteText":
@@ -634,6 +817,7 @@ function install(integration) {
           holders: [],
         });
       case "HelperAppShutdown":
+        stopMediaForDictation();
         setTimeout(() => send({ type: "shutdown" }), 50);
         return { ACK: true };
       default:
@@ -665,6 +849,7 @@ function install(integration) {
         });
     });
     child.once("close", () => {
+      stopMediaForDictation();
       if (helper === child) helper = null;
     });
   });
