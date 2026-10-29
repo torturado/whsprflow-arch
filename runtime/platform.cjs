@@ -118,6 +118,13 @@ function install(integration) {
   const waylandShortcuts = join(resources, "bin/linux-wayland-shortcuts");
   let helper = null;
   let portal = null;
+  let flowFetchEnabled = false;
+  let helperIntervalsRunning = false;
+  let clipboardPoll = null;
+  let clipboardHasBaseline = false;
+  let lastClipboardText = null;
+  let clipboardWritesInProgress = 0;
+  let shuttingDown = false;
   let shortcutsReady = false;
   let shortcutSignature = "";
   let registrationQueue = Promise.resolve();
@@ -133,6 +140,80 @@ function install(integration) {
   };
   const event = (name, payload) =>
     send({ type: "event", name, body: { payload } });
+  const shouldRunClipboardMonitor = () =>
+    flowFetchEnabled &&
+    helperIntervalsRunning &&
+    !shuttingDown &&
+    helper?.connected === true;
+  function readClipboardText() {
+    try {
+      return clipboard.readText();
+    } catch {
+      return null;
+    }
+  }
+  function clipboardUrl(text) {
+    if (
+      (!text.startsWith("http://") && !text.startsWith("https://")) ||
+      /[\r\n]/.test(text)
+    )
+      return null;
+    try {
+      const url = new URL(text);
+      if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+      return text;
+    } catch {
+      return null;
+    }
+  }
+  function observeClipboardText(text) {
+    if (!clipboardHasBaseline) {
+      lastClipboardText = text;
+      clipboardHasBaseline = true;
+      return;
+    }
+    if (text === lastClipboardText) return;
+    lastClipboardText = text;
+    if (clipboardWritesInProgress > 0 || !text) return;
+    const url = clipboardUrl(text);
+    if (url) event("ClipboardChanged", { text: url });
+  }
+  function seedClipboardBaseline() {
+    const text = readClipboardText();
+    clipboardHasBaseline = text !== null;
+    lastClipboardText = text;
+  }
+  function pollClipboard() {
+    if (!shouldRunClipboardMonitor()) {
+      stopClipboardMonitor();
+      return;
+    }
+    const text = readClipboardText();
+    if (text !== null) observeClipboardText(text);
+  }
+  function startClipboardMonitor() {
+    if (!shouldRunClipboardMonitor()) return;
+    if (clipboardPoll) return;
+    seedClipboardBaseline();
+    clipboardPoll = setInterval(pollClipboard, 250);
+    clipboardPoll.unref?.();
+  }
+  function stopClipboardMonitor() {
+    if (clipboardPoll) clearInterval(clipboardPoll);
+    clipboardPoll = null;
+    clipboardHasBaseline = false;
+    lastClipboardText = null;
+  }
+  function refreshClipboardMonitor() {
+    if (shouldRunClipboardMonitor()) startClipboardMonitor();
+    else stopClipboardMonitor();
+  }
+  function resetClipboardMonitorForHelper(child) {
+    if (helper !== child) return;
+    flowFetchEnabled = false;
+    helperIntervalsRunning = false;
+    stopClipboardMonitor();
+  }
   let mediaProcess = null;
   let mediaBuffer = "";
   let mediaState = null;
@@ -223,7 +304,11 @@ function install(integration) {
     if (integration.getState().prefs?.user.enableSounds !== false)
       send({ type: "event", name, body: true });
   };
-  app.once("before-quit", shutdownMediaService);
+  app.once("before-quit", () => {
+    shuttingDown = true;
+    stopClipboardMonitor();
+    shutdownMediaService();
+  });
 
   function emitKeys(codes, release) {
     for (const code of release ? [...codes].reverse() : codes) {
@@ -643,6 +728,9 @@ function install(integration) {
       rtf: clipboard.readRTF(),
       image: clipboard.readImage(),
     };
+    // Polling during paste would mistake the app's temporary text, or the
+    // clipboard restore, for a user copy.
+    clipboardWritesInProgress += 1;
     try {
       const target = await activeApp();
       const terminal = isTerminal(target.bundleId);
@@ -693,6 +781,11 @@ function install(integration) {
         timeElapsedMs: performance.now() - start,
       });
       throw error;
+    } finally {
+      const currentText = readClipboardText();
+      clipboardHasBaseline = currentText !== null;
+      lastClipboardText = currentText;
+      clipboardWritesInProgress -= 1;
     }
   }
 
@@ -770,9 +863,18 @@ function install(integration) {
         await registerShortcuts();
         return { ACK: true };
       case "StartAllIntervals":
-      case "StartAccessibilityServices":
+        helperIntervalsRunning = true;
+        refreshClipboardMonitor();
+        return { ACK: true };
       case "StopAllIntervals":
+        helperIntervalsRunning = false;
+        refreshClipboardMonitor();
+        return { ACK: true };
       case "UpdateFeatureFlags":
+        flowFetchEnabled = payload?.featureFlags?.["flow-fetch"]?.enabled === true;
+        refreshClipboardMonitor();
+        return { ACK: true };
+      case "StartAccessibilityServices":
       case "AudioCodecChanged":
       case "CancelPaste":
       case "RecordingStarted":
@@ -817,6 +919,8 @@ function install(integration) {
           holders: [],
         });
       case "HelperAppShutdown":
+        helperIntervalsRunning = false;
+        stopClipboardMonitor();
         stopMediaForDictation();
         setTimeout(() => send({ type: "shutdown" }), 50);
         return { ACK: true };
@@ -827,6 +931,9 @@ function install(integration) {
 
   app.on("wispr-linux-helper-created", (child) => {
     helper = child;
+    flowFetchEnabled = false;
+    helperIntervalsRunning = false;
+    stopClipboardMonitor();
     keyIndex = 0;
     pressed.clear();
     child.on("message", async (message) => {
@@ -850,8 +957,10 @@ function install(integration) {
     });
     child.once("close", () => {
       stopMediaForDictation();
+      resetClipboardMonitorForHelper(child);
       if (helper === child) helper = null;
     });
+    child.once("disconnect", () => resetClipboardMonitorForHelper(child));
   });
 
   app.on("web-contents-created", (_event, contents) => {

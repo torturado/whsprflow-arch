@@ -75,7 +75,7 @@ del protocolo de teclado virtual y puede no funcionar en GNOME o KDE.
 | URL y contexto de la pestaña del navegador | ⬜ Pendiente | No se obtiene la URL; limita el contexto y las reglas por sitio web. |
 | Contexto especializado de IDE | ⬜ Pendiente | No se emiten los eventos nativos de contexto de codigo. |
 | Aprender palabras a partir de correcciones | ⬜ Pendiente | No se observan las ediciones posteriores al pegado ni se emite `UpdateEditedText`. |
-| FlowFetch: detectar URL copiadas | ⬜ Pendiente | No se emite `ClipboardChanged`; tambien depende de los flags de Wispr. |
+| FlowFetch: detectar URL copiadas | ✅ Implementada | Sondeo de `clipboard.readText()` cada 250 ms solo con `flow-fetch.enabled === true` e intervalos activos; no reproduce el contenido preexistente al habilitar o reanudar, conserva el texto URL original y suprime el pegado propio. Xvfb valida el ciclo de vida y el pegado propio; Sway privado valida una copia externa sin foco, el frame fd 3 y el ACK del handler original de 1.6.1297. El runtime base 78525f1 falla al no emitir el evento. No se cambia el flag del servidor: el perfil anonimo no permitio verificar una fila `Links` ni la sincronizacion cloud. |
 
 ### Audio y reuniones
 
