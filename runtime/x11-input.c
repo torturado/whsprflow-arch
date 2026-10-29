@@ -20,15 +20,34 @@ static int wait_for_modifiers(Display *display) {
     return 1;
 }
 
+/* Focus usually sits on a child of the managed window, which carries
+   WM_CLASS; walk up to it. */
+static Window focused_window(Display *display) {
+    Window window, root = DefaultRootWindow(display);
+    int revert;
+    XGetInputFocus(display, &window, &revert);
+    while (window != None && window != PointerRoot && window != root) {
+        XClassHint hint = {0};
+        if (XGetClassHint(display, window, &hint)) {
+            if (hint.res_name) XFree(hint.res_name);
+            if (hint.res_class) XFree(hint.res_class);
+            return window;
+        }
+        Window parent, *children = NULL;
+        unsigned int count;
+        if (!XQueryTree(display, window, &root, &parent, &children, &count)) break;
+        if (children) XFree(children);
+        window = parent;
+    }
+    return root;
+}
+
 int main(int argc, char **argv) {
     Display *display = XOpenDisplay(NULL);
     if (!display) { fprintf(stderr, "Cannot open X11 display\n"); return 1; }
     int result = 0;
     if (argc == 2 && strcmp(argv[1], "active") == 0) {
-        Window window;
-        int revert;
-        XGetInputFocus(display, &window, &revert);
-        if (window == None || window == PointerRoot) window = DefaultRootWindow(display);
+        Window window = focused_window(display);
         XClassHint hint = {0};
         char *name = NULL;
         XGetClassHint(display, window, &hint);
@@ -38,13 +57,15 @@ int main(int argc, char **argv) {
         if (hint.res_class) XFree(hint.res_class);
         if (name) XFree(name);
     } else if (argc >= 3 && strcmp(argv[1], "release") == 0) {
+        /* The shortcut ends as soon as its chord stops being held, as with the
+           release binds on Wayland. */
         for (int attempt = 0; attempt < 12000; attempt++) {
             char keys[32];
-            int held = 0;
+            int held = 1;
             XQueryKeymap(display, keys);
             for (int i = 2; i < argc; i++) {
                 KeyCode code = XKeysymToKeycode(display, XStringToKeysym(argv[i]));
-                if (code && (keys[code / 8] & (1 << (code % 8)))) held = 1;
+                if (!code || !(keys[code / 8] & (1 << (code % 8)))) held = 0;
             }
             if (!held) break;
             if (attempt == 11999) result = 1;
@@ -54,7 +75,16 @@ int main(int argc, char **argv) {
         int event, error, major, minor;
         if (!XTestQueryExtension(display, &event, &error, &major, &minor)) {
             fprintf(stderr, "XTEST extension is unavailable\n"); result = 1;
-        } else if (!(result = wait_for_modifiers(display))) {
+        } else {
+            /* Waiting for the user to release modifiers must not redirect the
+               keystrokes to a window focused in the meantime. */
+            Window target = focused_window(display);
+            if (!(result = wait_for_modifiers(display)) && focused_window(display) != target) {
+                fprintf(stderr, "Focus changed before typing\n");
+                result = 1;
+            }
+        }
+        if (!result) {
             int paste = strcmp(argv[1], "paste") == 0;
             KeyCode codes[16];
             int count = paste ? 2 : argc - 2;

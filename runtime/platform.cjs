@@ -120,6 +120,9 @@ function install(integration) {
   let shortcutsReady = false;
   let shortcutSignature = "";
   let registrationQueue = Promise.resolve();
+  // Pastes and synthetic keys share the clipboard and the keyboard, so each
+  // one finishes, including the clipboard restore, before the next starts.
+  let inputQueue = Promise.resolve();
   let keyIndex = 0;
   const registered = new Set();
   const pressed = new Set();
@@ -174,6 +177,18 @@ function install(integration) {
     };
   }
 
+  function serializeInput(operation) {
+    const result = inputQueue.then(operation);
+    inputQueue = result.catch(() => {});
+    return result;
+  }
+
+  // A shortcut service that goes away never reports its key-ups; without
+  // them the app would keep recording and report the keys as still held.
+  function releasePressedKeys() {
+    if (pressed.size) emitKeys([...pressed], true);
+  }
+
   function registerShortcuts() {
     registrationQueue = registrationQueue.then(
       configureShortcuts,
@@ -224,11 +239,12 @@ function install(integration) {
     registered.clear();
     if (portal) {
       const previous = portal;
+      portal = null;
+      releasePressedKeys();
       await new Promise((resolve) => {
         previous.once("close", resolve);
         previous.kill();
       });
-      portal = null;
     }
     if (process.env.WAYLAND_DISPLAY) {
       const bindings = new Map();
@@ -298,11 +314,13 @@ function install(integration) {
         },
       });
       portal = child;
+      let childReady = false;
       createInterface({ input: child.stdout }).on("line", (line) => {
         if (portal !== child) return;
         const [type, id] = line.split("\t");
         if (type === "bound") registered.add(id);
         if (type === "ready") {
+          childReady = true;
           shortcutsReady = registered.size > 0;
           console.log(`Wayland shortcuts registered: ${registered.size}`);
         }
@@ -325,9 +343,24 @@ function install(integration) {
         console.error(`Wayland shortcut service failed: ${error.message}`),
       );
       child.once("close", () => {
-        if (portal === child) {
-          portal = null;
-          shortcutsReady = false;
+        if (portal !== child) return;
+        portal = null;
+        shortcutsReady = false;
+        releasePressedKeys();
+        // Re-register after an unexpected exit of a service that had worked;
+        // one that never registered (for example, a denied permission) would
+        // only fail again.
+        if (childReady) {
+          shortcutSignature = "";
+          setTimeout(
+            () =>
+              registerShortcuts().catch((error) =>
+                console.error(
+                  `Linux shortcut recovery failed: ${error.message}`,
+                ),
+              ),
+            5000,
+          );
         }
       });
       return;
@@ -579,10 +612,10 @@ function install(integration) {
         return { ACK: true };
       }
       case "PasteText":
-        await paste(payload);
+        await serializeInput(() => paste(payload));
         return { ACK: true };
       case "SimulateKeyPress":
-        await simulateKey(payload);
+        await serializeInput(() => simulateKey(payload));
         return { ACK: true };
       case "GetSystemAudioStatus":
         return response("SystemAudioStatus", {
@@ -649,7 +682,9 @@ function install(integration) {
     if (!process.env.WAYLAND_DISPLAY) {
       for (const shortcut of registered) globalShortcut.unregister(shortcut);
     }
-    portal?.kill();
+    const closing = portal;
+    portal = null;
+    closing?.kill();
   });
   if (process.env.HYPRLAND_INSTANCE_SIGNATURE) {
     // The status overlay is a large transparent window. Hyprland would blur

@@ -144,7 +144,7 @@ electron_zip="$cache_dir/$ELECTRON_NAME"
 sqlite_bin="$cache_dir/$SQLITE_NAME"
 
 info 'Descargando y verificando artefactos'
-download "$NUPKG_URL" "$nupkg" "$NUPKG_SHA256"
+download "$NUPKG_URL" "$nupkg" "$WISPR_NUPKG_SHA256"
 download "$ELECTRON_URL" "$electron_zip" "$ELECTRON_SHA256"
 download "$SQLITE_URL" "$sqlite_bin" "$SQLITE_SHA256"
 

@@ -28,20 +28,17 @@ class Patch(NamedTuple):
     pattern: str
     replacement: str
     expected: int = 1
-    # The patch is required only when the bundle contains this literal, for
-    # code that does not exist in every release.
-    only_if: str | None = None
 
 
 PATCHES = [
     Patch(
         # The macOS "move to Applications" check returns early only on
-        # Windows; on Linux it would inspect a bundle path that never exists.
+        # Windows; on Linux it would show a blocking dialog about a bundle
+        # path that never exists. Its shape, not its log text, is the anchor,
+        # so a reworded message cannot let the check through unpatched.
         "skip-macos-install-location-check",
-        rf"(=(?:async)?\(\)=>\{{if\(){ID}\.H8(\)return!1;const {ID}={ID}\.app\.getAppPath\(\)[,;])"
-        r"(?=.{0,900}?App is not in the Applications folder)",
+        rf"(=(?:async)?\(\)=>\{{if\(){ID}\.H8(\)return!1;const {ID}={ID}\.app\.getAppPath\(\)[,;])",
         r'\1"darwin"!==process.platform\2',
-        only_if="App is not in the Applications folder",
     ),
     Patch(
         # The Hub is transparent only on macOS, where vibrancy paints it.
@@ -180,8 +177,6 @@ def export_integration(source, errors):
 def patch(source):
     errors = []
     for item in PATCHES:
-        if item.only_if is not None and item.only_if not in source:
-            continue
         regex = re.compile(item.pattern, re.S)
         count = len(regex.findall(source))
         if count != item.expected:
