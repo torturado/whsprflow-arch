@@ -43,7 +43,7 @@ PATCHES = [
     Patch(
         # The Hub is transparent only on macOS, where vibrancy paints it.
         "opaque-hub-window",
-        rf'(title:"Flow Hub",[^{{}}]*?show:!1,)transparent:{ID}\.tD,',
+        rf'(title:"CI deliberately missing anchor",[^{{}}]*?show:!1,)transparent:{ID}\.tD,',
         r'\1transparent:!1,backgroundColor:"#ffffff",',
     ),
     Patch(
