@@ -2,7 +2,7 @@
 # Contributor: Albert Alvarez Estelles <114157589+kukapu@users.noreply.github.com>
 
 pkgname=whsprflow-arch
-pkgver=1.6.1209
+pkgver=1.6.1297
 pkgrel=1
 pkgdesc='Unofficial Wispr Flow desktop client for Arch Linux and Hyprland, without input-group access'
 arch=('x86_64')
@@ -58,7 +58,7 @@ conflicts=('wispr-flow')
 options=('!strip' '!debug')
 install=whsprflow-arch.install
 
-_electron_version=42.11.2
+_electron_version=43.8.3
 _nupkg="WisprFlow-${pkgver}-full.nupkg"
 _electron_zip="electron-v${_electron_version}-linux-x64.zip"
 _sqlite="node_sqlite3-${CARCH}.node"
@@ -84,8 +84,8 @@ source=(
 )
 noextract=("${_nupkg}" "${_electron_zip}")
 sha256sums=(
-  'f429ca871d74ed03625526dd4194217ebbfeee73dea9970404c2321d687c9a82'
-  '1e0b2a6d59bb8836858a24dec454c36e15a904dd1000a1053c8e36ecc44333bc'
+  '1eb63c1dd2523b198e71671227ce28729dd93092a1e3a97aec322c9472622280'
+  '73d7d6fe120c998db75834c23c8ce7ce8390607c198b2e167a28acd7937bef22'
   'c9bd0419f77efb3b5d3a691fda04e265f740ad8dc195f0b56003cdeac92e9a34'
   '2df22406188bfe9cac51bb93dfedc26b730084394ddee22f995fed6a099d72e3'
   'c32886c6e839779d8625ca65829b8fb4cb8849392cf0e7ba0362dea24ae69ae7'
