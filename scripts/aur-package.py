@@ -28,6 +28,7 @@ LOCAL_SOURCES = {
     "platform.cjs": "runtime/platform.cjs",
     "helper.cjs": "runtime/helper.cjs",
     "media.cjs": "runtime/media.cjs",
+    "meeting-audio.cjs": "runtime/meeting-audio.cjs",
     "helper-launcher": "runtime/helper-launcher",
     "x11-input.c": "runtime/x11-input.c",
     "wayland-shortcuts.c": "runtime/wayland-shortcuts.c",

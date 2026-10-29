@@ -1,5 +1,5 @@
 const { app } = require("electron");
-const { resolve } = require("node:path");
+const { join, resolve } = require("node:path");
 
 // Chromium multiplies the Wayland scale by GNOME's text-scaling-factor but
 // keeps the window geometry, so the compositor crops every window. GTK reads
@@ -23,3 +23,6 @@ app.setDesktopName("wispr-flow.desktop");
 
 const { linuxIntegration } = require("./.webpack/main/index.js");
 require("./linux-platform.cjs").install(linuxIntegration);
+require(join(process.resourcesPath, "linux-meeting-audio.cjs")).install(
+  linuxIntegration,
+);

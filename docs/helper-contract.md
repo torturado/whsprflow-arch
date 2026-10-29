@@ -641,18 +641,30 @@ tampoco las implementa (inferido, §1.5).
      `object:text-changed` de AT-SPI durante un tiempo acotado. Depende del punto 2.
    - *Esfuerzo*: M–L. *Riesgo*: medio-alto (privacidad y coste de CPU).
 
-9. **Notetaker y reuniones**: audio del sistema y detección automática.
-   - *Qué se pierde*: en Linux la grabadora de reuniones no captura el audio del
-     sistema: `setDisplayMediaRequestHandler` responde `t({})` fuera de win32 y
-     darwin. La detección automática por micrófono, los hablantes y el aviso de
-     consentimiento están bloqueados por las puertas darwin/win32 del main.
-   - *Mecanismo*: parchear el handler de display media para capturar en loopback (la
-     fuente monitor de PipeWire; hay que verificar el soporte de Chromium en Linux).
-     Para quién usa el micro: `pw-dump`/`pactl list source-outputs`
-     (`application.process.binary`). Ambas cosas exigen parches del bundle además del
-     helper.
-   - *Esfuerzo*: L. *Riesgo*: alto (parches frágiles entre versiones y superficie
-     grande).
+9. **Notetaker manual y audio de reuniones**: captura de micrófono y salida del
+   sistema dentro del flujo existente de Wispr.
+   - *Mecanismo*: el Hub usa `getUserMedia` para el micrófono y sustituye sus dos
+     adquisiciones de `getDisplayMedia` por un puente Linux cuando la capacidad
+     compartida `supportsLinuxMeetingSystemAudio` está activa. En el proceso main,
+     `pactl` resuelve la fuente monitor de la salida predeterminada y `parec` entrega
+     PCM mono s16le a 48 kHz. La capa Linux lo convierte en un `MediaStream` que entra
+     en el grafo de audio/ASR existente. El puente acepta IPC sólo del `webContents`
+     del Hub, limita la cola, espera datos antes de anunciar el inicio y detiene los
+     procesos si el consumidor se atasca, la fuente cambia/desaparece o el renderer
+     se cierra. No carga módulos Pulse ni cambia el enrutamiento del usuario.
+   - *Acceso*: se conservan las puertas de Wispr para cuenta, empresa, servidor,
+     plan, cuotas, permisos de micrófono y consentimiento. No se habilitan flags de
+     servidor ni se simula `process.platform`. El handler nativo
+     `setDisplayMediaRequestHandler` sigue sin instalarse en Linux; el puente usa el
+     monitor Pulse/PipeWire y no ese loopback de Electron.
+   - *Limitaciones*: la detección nativa por uso del micrófono o por navegador, el
+     auto-stop ligado a la llamada, la atribución de hablantes por aplicación y la
+     integración con el chat de consentimiento no están implementados. `GetMicrophoneHolders`
+     y `SetMicrophoneHoldersMonitor` siguen informando que no hay soporte. El flujo
+     manual conserva las pantallas y el texto de consentimiento de Notetaker de Wispr.
+   - *Requisitos*: `pactl`, `parec` y una salida predeterminada con fuente monitor
+     disponible (PipeWire-Pulse o PulseAudio). Si el monitor no existe o no produce
+     PCM, la captura falla en vez de entregar una pista vacía.
 
 10. **Avisos de audio** (`AudioCodecChanged`, `AudioInterruptionEvent`).
     - *Qué se pierde*: la sugerencia de usar un micro con cable con auriculares BT en

@@ -14,6 +14,10 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 	printf 'FAIL: falta resources/linux-media.cjs\n' >&2
 	exit 1
 }
+[[ -r $runtime/resources/linux-meeting-audio.cjs ]] || {
+	printf 'FAIL: falta resources/linux-meeting-audio.cjs\n' >&2
+	exit 1
+}
 tmp="$(mktemp -d)"
 xvfb_pid=''
 app_pid=''

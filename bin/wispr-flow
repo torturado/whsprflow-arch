@@ -258,6 +258,7 @@ run_doctor() {
 	printf 'Wispr Flow %s, Electron %s\n' \
 		"$(< "$app_dir/app-version")" "$(< "$app_dir/version")"
 	for tool in resources/linux-helper.cjs resources/linux-media.cjs \
+		resources/linux-meeting-audio.cjs \
 		resources/linux-helper-launcher \
 		resources/bin/linux-wayland-shortcuts resources/bin/linux-x11-input \
 		resources/bin/linux-atspi-text; do
@@ -274,6 +275,11 @@ run_doctor() {
 			fail "Falta $tool; el control de musica no funcionara"
 		fi
 	done
+	if command -v parec >/dev/null 2>&1; then
+		pass 'parec disponible para capturar audio de reuniones'
+	else
+		fail 'Falta parec; la captura manual del audio del sistema no funcionara'
+	fi
 
 	if [[ -n ${WAYLAND_DISPLAY:-} ]]; then
 		pass "Sesion Wayland: $WAYLAND_DISPLAY"

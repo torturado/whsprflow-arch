@@ -73,6 +73,7 @@ source=(
   'platform.cjs'
   'helper.cjs'
   'media.cjs'
+  'meeting-audio.cjs'
   'helper-launcher'
   'x11-input.c'
   'wayland-shortcuts.c'
@@ -87,17 +88,18 @@ sha256sums=(
   '1eb63c1dd2523b198e71671227ce28729dd93092a1e3a97aec322c9472622280'
   '73d7d6fe120c998db75834c23c8ce7ce8390607c198b2e167a28acd7937bef22'
   'c9bd0419f77efb3b5d3a691fda04e265f740ad8dc195f0b56003cdeac92e9a34'
-  '2df22406188bfe9cac51bb93dfedc26b730084394ddee22f995fed6a099d72e3'
-  'c32886c6e839779d8625ca65829b8fb4cb8849392cf0e7ba0362dea24ae69ae7'
-  '9d03e20524ddb294d42d03c87f20c447256614ed4c1e2b38b29ee13da478c491'
+  'cbe2dd440d17a6ec1ad84af085c49b01b772a8dfa853f6a947a38482e8cad6f9'
+  'b6b35aac13b14b32d6fb77f7cb50866fc4b6fdb789a07c6b1c306cdd3d0d8fe9'
+  'df85aa4db8bd0b9e760a823abfa3705411812d3d59b8e8a5bbb6979fcf3bfb44'
   'ee0fd70c0f1b4728e465a4599c9d23a8c99f793436bf250dbf3b622ec3d5cd43'
   '7027d78f4da86d14242edeec872296135d6cb9d0a6a3e360070a7e1aec7318ac'
   '9e7972720561d774d454f5b6a1c6bc2b8e1d77ca3a43c1e6c59777316f542778'
+  'ee10fb2c12587bda09b1ab190045e169f95eca68c63ca6acab8054165144c4c2'
   '0492899ccfd953580a428b9fe8701c796d8f3fee62efe0f9e0ea6179b24503b9'
   '8a01f83ea19da2c6bd433347ff164a8ded26f2616cd53a63e95da5420533bdd3'
   'e309e6dd28838351df6422e8794ceb68bff3ea051392c096630e8c3f6ec19a79'
   '2fb74f37db1a23729a6098cf37ea41939b47db3a4c0dfded9d066365d69f5f40'
-  '9439da612bf94404b7d37f344bc43a9caa9afdffd0847ba60596197b5e2b23f7'
+  'ea57bf1858e4dd982a927173ca6e51ead55d81f4a7b21eb232068ce0d09bb9e0'
   '174df9a2dd02c3bd4a6514ed2f6d23dbf1ea28409bf7a4805fa442e914ffbe83'
   '3b65d10698a9c944c5494cfd9a5fa3f04dd7b5a02f8fce0ace9333b6f1646ba5'
   '91644155f8240b02a3f2f24cce0b4c36c6e714c77bbe97359eb2eb50bfb79f21'
@@ -108,7 +110,7 @@ prepare() {
   rm -rf -- "$srcdir/support"
   install -Dm755 assemble-app.sh "$srcdir/support/scripts/assemble-app.sh"
   install -Dm644 patch-bundle.py "$srcdir/support/scripts/patch-bundle.py"
-  install -Dm644 main.cjs platform.cjs helper.cjs media.cjs x11-input.c wayland-shortcuts.c atspi-text.c \
+  install -Dm644 main.cjs platform.cjs helper.cjs media.cjs meeting-audio.cjs x11-input.c wayland-shortcuts.c atspi-text.c \
     -t "$srcdir/support/runtime"
   install -Dm755 helper-launcher "$srcdir/support/runtime/helper-launcher"
 }

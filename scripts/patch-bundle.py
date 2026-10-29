@@ -8,13 +8,16 @@ exactly the expected number of times; otherwise the patch is reported by name
 and nothing is written.
 
 Usage:
-  patch-bundle.py BUNDLE          patch BUNDLE in place
-  patch-bundle.py --check BUNDLE  only report whether every patch applies
+  patch-bundle.py BUNDLE [--app-dir APP]          patch bundle in place
+  patch-bundle.py --check BUNDLE [--app-dir APP]  report whether patches apply
 """
 
 import argparse
+import os
 import re
+import stat
 import sys
+import tempfile
 from pathlib import Path
 from typing import NamedTuple
 
@@ -110,6 +113,98 @@ PATCHES = [
     ),
 ]
 
+HUB_PRELOAD_PATCHES = [
+    Patch(
+        "linux-meeting-audio-platform-capability",
+        rf"(platform:\{{os:process\.platform,arch:process\.arch,isWindows:{ID},isMacOS:{ID},)",
+        r'\1supportsLinuxMeetingSystemAudio:"linux"===process.platform,',
+    ),
+    Patch(
+        "linux-meeting-audio-preload-api",
+        rf"(supportsNativeAccessibilityGuidance:[^,}}]*\}}\(\)\}},)(paths:\{{appSupportDir:{ID},logDir:{ID}\}})",
+        r'\1meetingAudio:(()=>{const {ipcRenderer}=require("electron");return {start:sessionId=>ipcRenderer.invoke("whsprflow:meeting-audio:start",sessionId),stop:sessionId=>ipcRenderer.invoke("whsprflow:meeting-audio:stop",sessionId),subscribe:(sessionId,onChunk,onError)=>{if("function"!==typeof onChunk||"function"!==typeof onError)throw new TypeError("Meeting audio listeners are required");const chunkListener=(_event,id,sequence,bytes)=>{if(id!==sessionId)return;try{onChunk(bytes);ipcRenderer.send("whsprflow:meeting-audio:ack",id,sequence)}catch(error){ipcRenderer.send("whsprflow:meeting-audio:fail",id,sequence,String(error?.message??error))}},errorListener=(_event,id,message)=>{if(id===sessionId)try{onError(String(message))}catch{}};ipcRenderer.on("whsprflow:meeting-audio:chunk",chunkListener),ipcRenderer.on("whsprflow:meeting-audio:error",errorListener);return()=>{ipcRenderer.removeListener("whsprflow:meeting-audio:chunk",chunkListener),ipcRenderer.removeListener("whsprflow:meeting-audio:error",errorListener)}}}})(),\2',
+    ),
+]
+
+HUB_MEETING_AUDIO_HELPER = r'''window.__whsprflowLinuxMeetingAudioStream??=async function(){
+  const api=window.electron?.meetingAudio;
+  if(!window.electron?.platform?.supportsLinuxMeetingSystemAudio||!api)
+    throw new Error("Linux meeting audio capture is unavailable");
+  const sessionId=crypto.randomUUID();
+  const sampleRate=48000;
+  const audioContext=new AudioContext({sampleRate,latencyHint:"interactive"});
+  const destination=audioContext.createMediaStreamDestination();
+  const processor=audioContext.createScriptProcessor(1024,0,1);
+  const silentGain=audioContext.createGain();
+  const ring=new Float32Array(sampleRate*2);
+  let read=0,write=0,size=0,stopped=false,unsubscribe=()=>{};
+  const track=destination.stream.getAudioTracks()[0];
+  const originalStop=track.stop.bind(track);
+  const cleanup=()=>{
+    if(stopped)return;
+    stopped=true;
+    unsubscribe();
+    Promise.resolve(api.stop(sessionId)).catch(()=>{});
+    processor.onaudioprocess=null;
+    processor.disconnect();
+    silentGain.disconnect();
+    if(audioContext.state!=="closed")audioContext.close().catch(()=>{});
+  };
+  const stopTrack=()=>{cleanup();originalStop()};
+  try{Object.defineProperty(track,"stop",{configurable:true,value:stopTrack})}
+  catch{track.addEventListener("ended",cleanup,{once:true})}
+  processor.onaudioprocess=event=>{
+    const output=event.outputBuffer.getChannelData(0);
+    for(let index=0;index<output.length;index++){
+      if(size){output[index]=ring[read];read=(read+1)%ring.length;size--}
+      else output[index]=0;
+    }
+  };
+  processor.connect(destination);
+  silentGain.gain.value=0;
+  processor.connect(silentGain);
+  silentGain.connect(audioContext.destination);
+  try{
+    unsubscribe=api.subscribe(sessionId,pcm=>{
+      const bytes=Uint8Array.from(pcm);
+      if(bytes.byteLength%2)throw new Error("Invalid PulseAudio PCM frame");
+      const samples=bytes.byteLength/2;
+      if(samples>ring.length-size)throw new Error("Meeting audio renderer queue is full");
+      const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+      for(let index=0;index<samples;index++){
+        ring[write]=view.getInt16(index*2,true)/32768;
+        write=(write+1)%ring.length;
+      }
+      size+=samples;
+    },message=>{
+      console.error("Linux meeting audio capture stopped:",message);
+      stopTrack();
+      track.dispatchEvent(new Event("ended"));
+    });
+    await audioContext.resume();
+    if(audioContext.state!=="running")throw new Error("Meeting audio context did not start");
+    await api.start(sessionId);
+    return destination.stream;
+  }catch(error){
+    stopTrack();
+    throw error;
+  }
+};'''
+
+HUB_BUNDLE_PATCHES = [
+    Patch(
+        "linux-meeting-audio-stream-adapter",
+        r"^(\(\(\)=>\{)",
+        r"\1" + HUB_MEETING_AUDIO_HELPER,
+    ),
+    Patch(
+        "linux-meeting-audio-capture-sites",
+        r"navigator\.mediaDevices\.getDisplayMedia\(\{audio:!0,video:!1\}\)",
+        '(window.electron.platform.supportsLinuxMeetingSystemAudio?window.__whsprflowLinuxMeetingAudioStream():navigator.mediaDevices.getDisplayMedia({audio:!0,video:!1}))',
+        expected=2,
+    ),
+]
+
 # Modules the Linux layer reads at run time, located by the exports they
 # declare (webpack's deterministic names) and a literal in their body.
 MODULES = {
@@ -182,8 +277,55 @@ def patch(source):
         if count != item.expected:
             errors.append(f"patch '{item.name}': expected {item.expected} match(es), found {count}")
             continue
-        source = regex.sub(item.replacement, source)
+        source = regex.sub(lambda match: match.expand(item.replacement), source)
     return export_integration(source, errors), errors
+
+
+def patch_sources(source, patches, errors):
+    for item in patches:
+        regex = re.compile(item.pattern, re.S)
+        count = len(regex.findall(source))
+        if count != item.expected:
+            errors.append(f"patch '{item.name}': expected {item.expected} match(es), found {count}")
+            continue
+        source = regex.sub(lambda match: match.expand(item.replacement), source)
+    return source
+
+
+def patch_application(bundle, app_dir):
+    errors = []
+    patched_bundle, bundle_errors = patch(bundle.read_text(encoding="utf-8", errors="surrogateescape"))
+    errors.extend(bundle_errors)
+    patched_files = {bundle: patched_bundle}
+    preload = app_dir / ".webpack/renderer/hub/preload.js"
+    hub = app_dir / ".webpack/renderer/hub/index.js"
+    for path, patches in ((preload, HUB_PRELOAD_PATCHES), (hub, HUB_BUNDLE_PATCHES)):
+        if not path.is_file():
+            errors.append(f"patch input '{path}': file is missing")
+            continue
+        source = path.read_text(encoding="utf-8", errors="surrogateescape")
+        patched = patch_sources(source, patches, errors)
+        patched_files[path] = patched
+    return patched_files, errors
+
+
+def write_atomically(files):
+    staged = []
+    try:
+        for path, content in files.items():
+            mode = stat.S_IMODE(path.stat().st_mode)
+            descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+            with os.fdopen(descriptor, "w", encoding="utf-8", errors="surrogateescape") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(temporary, mode)
+            staged.append((Path(temporary), path))
+        for temporary, path in staged:
+            os.replace(temporary, path)
+    finally:
+        for temporary, _path in staged:
+            temporary.unlink(missing_ok=True)
 
 
 def main():
@@ -191,17 +333,29 @@ def main():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--check", action="store_true", help="report without writing")
+    parser.add_argument(
+        "--app-dir",
+        type=Path,
+        help="also patch the Hub preload and renderer bundles in this extracted app",
+    )
     parser.add_argument("bundle", type=Path)
     args = parser.parse_args()
-    source = args.bundle.read_text(encoding="utf-8", errors="surrogateescape")
-    patched, errors = patch(source)
+    if args.app_dir:
+        files, errors = patch_application(args.bundle, args.app_dir)
+        patched = files.get(args.bundle)
+    else:
+        source = args.bundle.read_text(encoding="utf-8", errors="surrogateescape")
+        patched, errors = patch(source)
     for error in errors:
         print(f"ERROR: {error}", file=sys.stderr)
     if errors:
-        print("Linux patches do not apply; the bundle was left untouched.", file=sys.stderr)
+        print("Linux patches do not apply; no files were changed.", file=sys.stderr)
         return 1
     if not args.check:
-        args.bundle.write_text(patched, encoding="utf-8", errors="surrogateescape")
+        if args.app_dir:
+            write_atomically({path: content for path, content in files.items() if content is not None})
+        else:
+            write_atomically({args.bundle: patched})
     print(f"Linux patches apply to {args.bundle}")
     return 0
 

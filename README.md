@@ -204,7 +204,15 @@ namespaces del kernel.
   comunicacion no se silencian y el audio se restaura al terminar el dictado.
 - AT-SPI aporta el contexto y la seleccion del campo enfocado cuando la app lo
   expone; Chromium y Electron pueden requerir accesibilidad activada por proceso.
-  No se captura audio del sistema ni de reuniones. Consulta
+- El flujo manual de Notetaker puede capturar el microfono y el audio de salida
+  del sistema mediante el monitor de PipeWire-Pulse/PulseAudio. Requiere que la
+  sesion tenga una salida predeterminada con su fuente `.monitor`, y los paquetes
+  `pactl` y `parec`. El audio pasa por el grafo existente de Wispr; las puertas de
+  cuenta, empresa, permisos y consentimiento siguen vigentes.
+- Linux no ofrece la deteccion nativa de reuniones por navegador/microfono, el
+  auto-stop ligado a la llamada, la atribucion de hablantes por aplicacion ni la
+  integracion de consentimiento con el chat de la reunion. Usa el flujo manual
+  de Notetaker y sigue el aviso de consentimiento de Wispr. Consulta
   `docs/helper-contract.md`.
 - En GNOME o KDE el pegado puede no funcionar, porque dependen del protocolo de
   teclado virtual.
