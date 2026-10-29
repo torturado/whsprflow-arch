@@ -142,6 +142,7 @@ function install(integration) {
   let clipboardHasBaseline = false;
   let lastClipboardText = null;
   let clipboardWritesInProgress = 0;
+  let editObservation = null;
   let shuttingDown = false;
   let shortcutsReady = false;
   let regularShortcutSignature = "";
@@ -175,6 +176,10 @@ function install(integration) {
     helperIntervalsRunning &&
     !shuttingDown &&
     helper?.connected === true;
+  const shouldObserveEditedText = () => {
+    const prefs = integration.getState().prefs?.user;
+    return prefs?.useAxContext === true && prefs?.shouldAutoLearnWords === true;
+  };
   function readClipboardText() {
     try {
       return clipboard.readText();
@@ -340,9 +345,198 @@ function install(integration) {
     stopContextualStateMonitor();
     releasePressedKeys();
     stopClipboardMonitor();
+    stopEditedTextObservation();
     shutdownMediaService();
     void stopX11Watcher();
   });
+
+  function stopEditedTextObservation(observation = editObservation, cancel = true) {
+    if (observation === null) return;
+    if (editObservation === observation) editObservation = null;
+    if (observation.focusTimer !== null) clearInterval(observation.focusTimer);
+    if (!cancel || observation.child.exitCode !== null || observation.child.killed)
+      return;
+    try {
+      if (observation.child.stdin.writable)
+        observation.child.stdin.write("cancel\n");
+    } catch {}
+    const terminate = setTimeout(() => {
+      if (observation.child.exitCode === null) observation.child.kill("SIGTERM");
+    }, 250);
+    terminate.unref();
+  }
+
+  function finishEditedTextObservation(observation = editObservation) {
+    if (observation === null || editObservation !== observation) return;
+    if (!shouldObserveEditedText() || !observation.child.stdin.writable) {
+      stopEditedTextObservation(observation);
+      return;
+    }
+    if (observation.focusTimer !== null) {
+      clearInterval(observation.focusTimer);
+      observation.focusTimer = null;
+    }
+    observation.finalizing = true;
+    try {
+      observation.child.stdin.write("finish\n");
+    } catch {
+      stopEditedTextObservation(observation);
+    }
+  }
+
+  async function startEditedTextObservation(text, target, pasteId) {
+    stopEditedTextObservation();
+    if (
+      !shouldObserveEditedText() ||
+      typeof text !== "string" ||
+      text.length === 0 ||
+      text.includes("\0") ||
+      [...text].length > 4000
+    )
+      return null;
+
+    const isHyprland = Boolean(process.env.HYPRLAND_INSTANCE_SIGNATURE);
+    const processId = isHyprland ? target.processId : 0;
+    const windowId = isHyprland ? "" : target.windowId;
+    if (
+      (isHyprland && (!Number.isSafeInteger(processId) || processId <= 0 || !target.address)) ||
+      (!isHyprland && (typeof windowId !== "string" || !/^\d+$/.test(windowId)))
+    )
+      return null;
+
+    let child;
+    try {
+      child = spawn(atspiText, ["observe", String(processId), windowId], {
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+    } catch {
+      return null;
+    }
+    const observation = {
+      child,
+      pasteId,
+      target,
+      ready: false,
+      completed: false,
+      finalizing: false,
+      focusTimer: null,
+      checkingFocus: false,
+    };
+    editObservation = observation;
+    let output = "";
+    let resolveReady;
+    const ready = new Promise((resolve) => {
+      resolveReady = resolve;
+    });
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      output += chunk;
+      for (let end; (end = output.indexOf("\n")) !== -1; ) {
+        const line = output.slice(0, end);
+        output = output.slice(end + 1);
+        let message;
+        try {
+          message = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (message.type === "ready") {
+          observation.ready = true;
+          resolveReady(true);
+        } else if (
+          message.type === "update" &&
+          typeof message.pastedText === "string" &&
+          typeof message.editedText === "string" &&
+          !observation.completed
+        ) {
+          observation.completed = true;
+          if (editObservation === observation && shouldObserveEditedText())
+            event("UpdateEditedText", {
+              pasteId: observation.pasteId,
+              pastedText: message.pastedText,
+              editedText: message.editedText,
+            });
+          stopEditedTextObservation(observation, false);
+        }
+      }
+    });
+    child.once("error", () => resolveReady(false));
+    child.stdin.on("error", () => resolveReady(false));
+    child.once("close", () => {
+      resolveReady(false);
+      stopEditedTextObservation(observation, false);
+    });
+    // Observation is optional; a broken pipe must not fail or skip the paste.
+    try {
+      child.stdin.write(`${Buffer.from(text, "utf8").toString("base64")}\n`);
+    } catch {
+      stopEditedTextObservation(observation);
+      return null;
+    }
+    const readyTimeout = setTimeout(() => resolveReady(false), 500);
+    const isReady = await ready;
+    clearTimeout(readyTimeout);
+    if (!isReady || editObservation !== observation) {
+      stopEditedTextObservation(observation);
+      return null;
+    }
+    return observation;
+  }
+
+  function beginEditedTextObservation(observation) {
+    if (observation === null || editObservation !== observation) return;
+    if (!shouldObserveEditedText() || !observation.child.stdin.writable) {
+      stopEditedTextObservation(observation);
+      return;
+    }
+    try {
+      observation.child.stdin.write("begin\n");
+    } catch {
+      stopEditedTextObservation(observation);
+    }
+  }
+
+  function armEditedTextObservation(observation) {
+    if (observation === null || editObservation !== observation) return;
+    if (!shouldObserveEditedText() || !observation.child.stdin.writable) {
+      stopEditedTextObservation(observation);
+      return;
+    }
+    try {
+      observation.child.stdin.write("arm\n");
+    } catch {
+      stopEditedTextObservation(observation);
+      return;
+    }
+    const checkFocus = async () => {
+      if (
+        observation.checkingFocus ||
+        editObservation !== observation ||
+        observation.completed ||
+        observation.finalizing
+      )
+        return;
+      observation.checkingFocus = true;
+      try {
+        if (!shouldObserveEditedText()) {
+          stopEditedTextObservation(observation);
+          return;
+        }
+        const current = await activeApp();
+        const sameTarget = process.env.HYPRLAND_INSTANCE_SIGNATURE
+          ? current.processId === observation.target.processId &&
+            current.address === observation.target.address
+          : current.windowId === observation.target.windowId;
+        if (!sameTarget) stopEditedTextObservation(observation);
+      } catch {
+        stopEditedTextObservation(observation);
+      } finally {
+        observation.checkingFocus = false;
+      }
+    };
+    observation.focusTimer = setInterval(checkFocus, 250);
+    checkFocus();
+  }
 
   function emitKeys(codes, release) {
     for (const code of release ? [...codes].reverse() : codes) {
@@ -1392,6 +1586,7 @@ function install(integration) {
 
   async function paste(payload) {
     const start = performance.now();
+    stopEditedTextObservation();
     const previous = {
       text: clipboard.readText(),
       html: clipboard.readHTML(),
@@ -1401,9 +1596,16 @@ function install(integration) {
     // Polling during paste would mistake the app's temporary text, or the
     // clipboard restore, for a user copy.
     clipboardWritesInProgress += 1;
+    let editObserver = null;
     try {
       const target = await activeApp();
       const terminal = isTerminal(target.bundleId);
+      if (!payload.htmlText)
+        editObserver = await startEditedTextObservation(
+          payload.text,
+          target,
+          payload.pasteId,
+        );
       clipboard.write({
         text: payload.text,
         ...(payload.htmlText ? { html: payload.htmlText } : {}),
@@ -1413,6 +1615,7 @@ function install(integration) {
         // without an input serial. wl-copy uses the compositor's data-control
         // protocol, so the real clipboard is ready before the paste keystroke.
         copyWaylandText(payload.text);
+        beginEditedTextObservation(editObserver);
         await execute(
           waylandInput,
           [
@@ -1428,6 +1631,7 @@ function install(integration) {
           { timeout: 3000 },
         );
       } else {
+        beginEditedTextObservation(editObserver);
         await executeX11Input(
           [162, ...(terminal ? [160] : []), 86],
           terminal ? ["key", "Control_L", "Shift_L", "v"] : ["paste"],
@@ -1439,11 +1643,13 @@ function install(integration) {
         success: true,
         timeElapsedMs: performance.now() - start,
       });
+      armEditedTextObservation(editObserver);
       if (!process.env.WAYLAND_DISPLAY) {
         await pause(400);
         if (clipboard.readText() === payload.text) clipboard.write(previous);
       }
     } catch (error) {
+      stopEditedTextObservation(editObserver);
       event("PasteOutcome", {
         pasteId: payload.pasteId,
         success: false,
@@ -1560,6 +1766,7 @@ function install(integration) {
         playSound("PlayDictationStopSound");
         return { ACK: true };
       case "DictationStart": {
+        finishEditedTextObservation();
         dictationShortcutWindow = true;
         monitorContextualState();
         registerShortcuts().catch((error) =>
@@ -1619,6 +1826,7 @@ function install(integration) {
           console.error(`Linux shortcut refresh failed: ${error.message}`),
         );
         stopClipboardMonitor();
+        stopEditedTextObservation();
         stopMediaForDictation();
         setTimeout(() => send({ type: "shutdown" }), 50);
         return { ACK: true };
@@ -1657,6 +1865,7 @@ function install(integration) {
     });
     child.once("close", () => {
       stopMediaForDictation();
+      stopEditedTextObservation();
       resetClipboardMonitorForHelper(child);
       if (helper === child) {
         helper = null;

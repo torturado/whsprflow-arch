@@ -1,9 +1,10 @@
 # Contrato IPC app ↔ helper nativo (Wispr Flow 1.6.1264)
 
 Las filas `UpdateFeatureFlags`, `StartAllIntervals`/`StopAllIntervals`,
-`ClipboardChanged`, `GetActiveAppInfo`, `GetAppInfo`, `DictationStart` y
-`AppInfoUpdate` se revalidaron contra Wispr Flow 1.6.1297 el 29 de octubre de
-2026. El resto del inventario mantiene la referencia indicada en cada sección.
+`ClipboardChanged`, `GetActiveAppInfo`, `GetAppInfo`, `DictationStart`,
+`AppInfoUpdate` y `UpdateEditedText` se revalidaron contra Wispr Flow 1.6.1297
+el 29 de octubre de 2026. El resto del inventario mantiene la referencia
+indicada en cada sección.
 
 Inventario del contrato entre el proceso principal de Electron de Wispr Flow
 1.6.1264 y su helper nativo (en Windows, `Release/Wispr Flow Helper.exe`, .NET),
@@ -449,7 +450,7 @@ Windows tiene un `Send<Tipo>Request` explícito (**sí**), sólo el tipo en su m
 | 3 | AppInfoUpdate | App, bundle y URL en primer plano. **Es la única fuente de `appName`/`appBundleID` del dictado** (`M.appName=""` en el reset); determina `appType` (estilo por tipo de app, formato Email/Slack, contexto IDE) y lo propaga al hub, al status y a gRPC `updateAppInfo` | sí | impl: `handle()`, caso `DictationStart`, con URL AT-SPI cuando `useAxContext` está activo | impl condicionado: `atspi_app.rs:115`, `kwin.rs:96`, `gnome.rs:103`, **sólo tras `SetFocusChangeDetectorState{active:true}`** (estado inicial `false`: `atspi_app.rs:170`, `kwin.rs:238`, `gnome.rs:173`) | = B |
 | 4 | PlayDictationStartSound | El hub reproduce el sonido de inicio si `enableSounds` | sí | impl: `playSound()` desde el caso `DictationStart`, cuerpo `true` sólo si `prefs.user.enableSounds !== false` | ausente | emulado en el main de kukapu en 1.6.957 (`linux-runtime-fixes.sh:156–175`); **no aplica a 1.6.1264** |
 | 5 | PlayDictationStopSound | Ídem, sonido de fin | sí | impl: `playSound()` desde el caso `DictationStop`, cuerpo `true` sólo si `prefs.user.enableSounds !== false` | ausente | ídem (`linux-runtime-fixes.sh:192–212`) |
-| 6 | UpdateEditedText | Ediciones del usuario tras pegar: métricas y **aprendizaje automático de palabras del diccionario** (`shouldAutoLearnWords`) | sí | ausente | ausente | ausente |
+| 6 | UpdateEditedText | Ediciones del usuario tras pegar: métricas y **aprendizaje automático de palabras del diccionario** (`shouldAutoLearnWords`) | sí | impl: AT-SPI sigue el tramo insertado por un `PasteText` correcto; emite el evento con su `pasteId` y el texto corregido para el handler y los consumidores oficiales | ausente | ausente |
 | 7 | DictatedTextVerification | Verificación de la inserción (telemetría) | sí | ausente | ausente | ausente |
 | 8 | DockInfoUpdate | Visibilidad del Dock → recolocación (macOS) | modelo | ausente | ausente | ausente |
 | 9 | HardwareInfoUpdate | Clamshell y ratones conectados (promo de ratón, avisos de AirPods) | sí | ausente | ausente | ausente |
@@ -497,7 +498,7 @@ separado en X11.
 
 | Helper | impl | emulado en el main | ausente |
 |---|---|---|---|
-| A | 8 (KeypressEvent, AppInfoUpdate, TextBoxInfo al recibir DictationStart, PasteOutcome, los dos sonidos cuando están habilitados, IsMediaPlayingUpdate y ClipboardChanged) | 0 | 40 |
+| A | 9 (KeypressEvent, AppInfoUpdate, TextBoxInfo al recibir DictationStart, PasteOutcome, los dos sonidos cuando están habilitados, IsMediaPlayingUpdate, ClipboardChanged y UpdateEditedText) | 0 | 39 |
 | B | 2 (KeypressEvent, AppInfoUpdate condicionado) | 0 | 46 |
 | kukapu histórico | 2 (de B) | 2 sonidos en 1.6.957; **0 en 1.6.1264** | 46 |
 | Windows (referencia) | 26 con emisor explícito | — | — |
@@ -752,12 +753,36 @@ tampoco las implementa (inferido, §1.5).
    - *Limitación*: la pausa requiere un reproductor MPRIS compatible. El mute cubre
      streams de reproducción visibles por PulseAudio/PipeWire-Pulse.
 
-8. **Aprendizaje de palabras por ediciones** (`UpdateEditedText`) y verificación de
-   la inserción.
-   - *Qué se pierde*: el diccionario no aprende de las correcciones del usuario.
-   - *Mecanismo*: tras pegar, observar el campo con los eventos
-     `object:text-changed` de AT-SPI durante un tiempo acotado. Depende del punto 2.
-   - *Esfuerzo*: M–L. *Riesgo*: medio-alto (privacidad y coste de CPU).
+8. **Aprendizaje de palabras por ediciones** (`UpdateEditedText`; resuelto en A).
+   - *Qué se pierde en B*: el helper no informa de las correcciones y el cliente no
+     puede actualizar el historial ni ejecutar su ruta de aprendizaje automático.
+   - *Mecanismo en A*: si `useAxContext` y `shouldAutoLearnWords` están activos,
+     antes de un pegado de texto plano se fija el campo AT-SPI enfocado y su caret
+     o selección. Se escucha `object:text-changed:insert` y `:delete` sólo en ese
+     objeto. La inserción debe coincidir con el texto de `PasteText`, su posición
+     inicial y el `pasteId`; el seguimiento del tramo usa offsets de caracteres
+     Unicode. Tras el `PasteOutcome` correcto, una edición del tramo emite
+     `UpdateEditedText` y el handler oficial consume la observación registrada.
+     No se consulta el portapapeles para inferir cambios. Los campos de contraseña
+     se rechazan al empezar y antes de leer el tramo.
+   - *Límites y ciclo de vida*: el cliente limita la entrada a 4.000 caracteres
+     Unicode; el helper nativo rechaza textos de más de 10.000. La observación dura
+     como máximo 12 segundos y termina tras un segundo sin ediciones, al perder el
+     foco o al empezar otro dictado. Un pegado fallido o reemplazado, el cierre del
+     helper y las preferencias desactivadas cancelan la observación. Sólo se
+     observan campos que exponen texto editable por AT-SPI; los pegados con HTML no
+     se siguen.
+   - *Verificación*: el cliente 1.6.1297 en Xvfb/X11 aceptó el evento fd 3 con un
+     `pasteId` conocido; el callback terminal de un solo uso recibió `pastedText` y
+     `editedText`, el cliente respondió ACK para ese UUID y el consumidor oficial
+     persistió `editedText` en el historial local. Un campo Chromium aislado probó
+     la secuencia de inserción y corrección, offsets Unicode, foco cambiado, texto
+     sin cambios, inserción fallida, cancelación y el límite antes del dictado
+     siguiente. Las dos preferencias desactivadas evitaron emitir el evento.
+     La ejecución no estaba autenticada: no afirma que una palabra aprendida se
+     añadiera al diccionario ni que se sincronizara con el servicio.
+   - *Esfuerzo y riesgo*: M; limitado al campo enfocado y al tramo pegado, pero
+     requiere que la aplicación objetivo exponga el texto mediante AT-SPI.
 
 9. **Notetaker manual y audio de reuniones**: captura de micrófono y salida del
    sistema dentro del flujo existente de Wispr.

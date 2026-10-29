@@ -3,9 +3,11 @@
 #include <X11/Xutil.h>
 #include <atspi/atspi.h>
 #include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define MAX_TREE_NODES 500
 #define MAX_TREE_DEPTH 40
@@ -24,6 +26,12 @@
 #define MAX_URL_DOCUMENTS 32
 #define MAX_URL_BYTES 8192
 #define MAX_URL_SEARCH_MS 100
+#define MAX_OBSERVED_PASTE_CHARS 10000
+#define MAX_OBSERVED_PASTE_BYTES (MAX_OBSERVED_PASTE_CHARS * 4)
+#define MAX_OBSERVED_PASTE_BASE64_BYTES (((MAX_OBSERVED_PASTE_BYTES + 2) / 3) * 4)
+#define EDIT_OBSERVATION_INPUT_TIMEOUT_MS 1000
+#define EDIT_OBSERVATION_TIMEOUT_MS 12000
+#define EDIT_OBSERVATION_IDLE_MS 1000
 
 typedef struct {
 	AtspiAccessible *accessible;
@@ -60,6 +68,31 @@ typedef struct {
 	gint depth;
 	gboolean under_selected_tab;
 } UrlSearchNode;
+
+typedef struct {
+	AtspiAccessible *application;
+	AtspiAccessible *target;
+	AtspiText *text;
+	AtspiEventListener *listener;
+	GMainLoop *loop;
+	gchar *pasted_text;
+	guint pid;
+	gulong window_id;
+	gint insertion_start;
+	gint selection_end;
+	gint span_start;
+	gint span_end;
+	gint replacement_offset;
+	gint64 deadline;
+	gint64 arm_deadline;
+	gint64 last_change;
+	gboolean paste_listening;
+	gboolean armed;
+	gboolean paste_observed;
+	gboolean changed;
+	gboolean replacement_pending;
+	gboolean finished;
+} EditObservation;
 
 static void clear_error(GError **error) {
 	if (*error != NULL) g_clear_error(error);
@@ -532,7 +565,7 @@ static void print_url(const gchar *url) {
 
 static AtspiText *find_focused_text(AtspiAccessible *application,
 		gboolean require_editable, gboolean require_selection,
-		gboolean *password_focused) {
+		gboolean *password_focused, AtspiAccessible **target_accessible) {
 	GQueue queue = G_QUEUE_INIT;
 	SearchNode *initial = g_new0(SearchNode, 1);
 	initial->accessible = g_object_ref(application);
@@ -566,6 +599,8 @@ static AtspiText *find_focused_text(AtspiAccessible *application,
 					: 0;
 				if (error == NULL && (!require_selection || selections > 0)) {
 					found = g_object_ref(text);
+					if (target_accessible != NULL)
+						*target_accessible = g_object_ref(node->accessible);
 					g_object_unref(text);
 					g_object_unref(node->accessible);
 					g_free(node);
@@ -1166,11 +1201,437 @@ static int print_active_url(int argc, char **argv) {
 	return 0;
 }
 
+static gchar *read_observer_paste_text(void) {
+	gchar line[MAX_OBSERVED_PASTE_BASE64_BYTES + 1];
+	gsize length = 0;
+	gboolean complete = FALSE;
+	gint64 deadline = g_get_monotonic_time() +
+		EDIT_OBSERVATION_INPUT_TIMEOUT_MS * 1000;
+	while (!complete) {
+		gint64 remaining = deadline - g_get_monotonic_time();
+		if (remaining <= 0) return NULL;
+		struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
+		gint timeout = (gint)((remaining + 999) / 1000);
+		gint ready = poll(&input, 1, timeout);
+		if (ready < 0) {
+			if (errno == EINTR) continue;
+			return NULL;
+		}
+		if (ready == 0 || (input.revents & (POLLERR | POLLNVAL)) != 0)
+			return NULL;
+		if ((input.revents & (POLLIN | POLLHUP)) == 0) continue;
+
+		gchar buffer[4096];
+		gsize remaining_bytes = MAX_OBSERVED_PASTE_BASE64_BYTES - length;
+		gsize read_size = MIN(sizeof(buffer), remaining_bytes + 1);
+		ssize_t count = read(STDIN_FILENO, buffer, read_size);
+		if (count < 0) {
+			if (errno == EINTR || errno == EAGAIN) continue;
+			return NULL;
+		}
+		if (count == 0) return NULL;
+		for (ssize_t index = 0; index < count; index++) {
+			if (buffer[index] == '\n') {
+				complete = TRUE;
+				break;
+			}
+			if (length == MAX_OBSERVED_PASTE_BASE64_BYTES) return NULL;
+			line[length++] = buffer[index];
+		}
+	}
+	if (length > 0 && line[length - 1] == '\r') length--;
+	if (length == 0) return NULL;
+	line[length] = '\0';
+	gsize decoded_length = 0;
+	guchar *decoded = g_base64_decode(line, &decoded_length);
+	if (decoded == NULL || decoded_length == 0 ||
+		decoded_length > MAX_OBSERVED_PASTE_BYTES ||
+		!g_utf8_validate((const gchar *)decoded, decoded_length, NULL)) {
+		g_free(decoded);
+		return NULL;
+	}
+	gchar *text = g_strndup((const gchar *)decoded, decoded_length);
+	g_free(decoded);
+	glong characters = g_utf8_strlen(text, -1);
+	if (characters <= 0 || characters > MAX_OBSERVED_PASTE_CHARS) {
+		g_free(text);
+		return NULL;
+	}
+	return text;
+}
+
+static gboolean same_accessible(AtspiAccessible *left,
+		AtspiAccessible *right) {
+	if (left == NULL || right == NULL || !ATSPI_IS_OBJECT(left) ||
+		!ATSPI_IS_OBJECT(right)) return FALSE;
+	const gchar *left_path = ATSPI_OBJECT(left)->path;
+	const gchar *right_path = ATSPI_OBJECT(right)->path;
+	return left_path != NULL && right_path != NULL &&
+		g_strcmp0(left_path, right_path) == 0;
+}
+
+static gboolean observation_target_focused(EditObservation *observation) {
+	AtspiStateSet *states = atspi_accessible_get_state_set(observation->target);
+	if (states == NULL) return FALSE;
+	gboolean focused = state_contains(states, ATSPI_STATE_FOCUSED) &&
+		state_contains(states, ATSPI_STATE_EDITABLE);
+	g_object_unref(states);
+	guint active_pid = observation->window_id != 0
+		? focused_x11_pid() : focused_pid();
+	if (!focused || active_pid != observation->pid) return FALSE;
+	if (observation->window_id != 0 &&
+		(gulong)active_x11_window() != observation->window_id) return FALSE;
+	return TRUE;
+}
+
+static gchar *read_observed_span(EditObservation *observation) {
+	if (is_sensitive_field(observation->target)) return NULL;
+	GError *error = NULL;
+	gint count = atspi_text_get_character_count(observation->text, &error);
+	if (error != NULL || count < 0 || observation->span_start < 0 ||
+		observation->span_end < observation->span_start ||
+		observation->span_end > count) {
+		clear_error(&error);
+		return NULL;
+	}
+	gchar *value = atspi_text_get_text(observation->text,
+		observation->span_start, observation->span_end, &error);
+	if (error != NULL) {
+		clear_error(&error);
+		g_free(value);
+		return NULL;
+	}
+	if (value == NULL || !g_utf8_validate(value, -1, NULL) ||
+		g_utf8_strlen(value, -1) > MAX_OBSERVED_PASTE_CHARS) {
+		g_free(value);
+		return NULL;
+	}
+	return value;
+}
+
+static gint event_text_length(AtspiEvent *event);
+
+static gboolean inserted_text_matches(EditObservation *observation,
+		AtspiEvent *event) {
+	if (event->detail1 != observation->insertion_start ||
+		event_text_length(event) !=
+			g_utf8_strlen(observation->pasted_text, -1)) return FALSE;
+	if (G_VALUE_HOLDS_STRING(&event->any_data)) {
+		const gchar *inserted = g_value_get_string(&event->any_data);
+		if (inserted != NULL) return g_strcmp0(inserted, observation->pasted_text) == 0;
+	}
+	gint original_start = observation->span_start;
+	gint original_end = observation->span_end;
+	observation->span_start = observation->insertion_start;
+	observation->span_end = observation->insertion_start + event->detail2;
+	gchar *current = read_observed_span(observation);
+	observation->span_start = original_start;
+	observation->span_end = original_end;
+	gboolean matches = current != NULL &&
+		g_strcmp0(current, observation->pasted_text) == 0;
+	g_free(current);
+	return matches;
+}
+
+static gint event_text_length(AtspiEvent *event) {
+	if (G_VALUE_HOLDS_STRING(&event->any_data)) {
+		const gchar *text = g_value_get_string(&event->any_data);
+		if (text != NULL && *text != '\0' && g_utf8_validate(text, -1, NULL)) {
+			glong characters = g_utf8_strlen(text, -1);
+			if (characters > 0 && characters <= G_MAXINT)
+				return (gint)characters;
+		}
+	}
+	return event->detail2;
+}
+
+static gboolean finish_edit_observation(EditObservation *observation,
+		gboolean emit_update) {
+	if (observation->finished) return G_SOURCE_REMOVE;
+	if (emit_update && observation->armed && observation->paste_observed &&
+		observation->changed) {
+		gchar *edited_text = read_observed_span(observation);
+		if (edited_text != NULL && *edited_text != '\0' &&
+			g_strcmp0(edited_text, observation->pasted_text) != 0) {
+			fputs("{\"type\":\"update\",\"pastedText\":", stdout);
+			print_json_string(observation->pasted_text);
+			fputs(",\"editedText\":", stdout);
+			print_json_string(edited_text);
+			fputs("}\n", stdout);
+			fflush(stdout);
+		}
+		g_free(edited_text);
+	}
+	observation->finished = TRUE;
+	if (observation->loop != NULL) g_main_loop_quit(observation->loop);
+	return G_SOURCE_REMOVE;
+}
+
+static void edit_text_changed(AtspiEvent *event, void *user_data) {
+	EditObservation *observation = user_data;
+	if (observation->finished || !same_accessible(event->source,
+			observation->target) || event->type == NULL) return;
+	gboolean inserted = g_str_has_suffix(event->type, ":insert");
+	gboolean deleted = g_str_has_suffix(event->type, ":delete");
+	if ((!inserted && !deleted) || event->detail1 < 0 || event->detail2 <= 0)
+		return;
+
+	if (!observation->paste_observed) {
+		if (observation->paste_listening && inserted &&
+			inserted_text_matches(observation, event)) {
+			observation->paste_observed = TRUE;
+			observation->span_start = observation->insertion_start;
+			observation->span_end = observation->insertion_start +
+				event_text_length(event);
+		}
+		return;
+	}
+	gint start = observation->span_start;
+	gint end = observation->span_end;
+	gint offset = event->detail1;
+	/* Read event text only when needed to track the pasted span. */
+	if (inserted) {
+		if (offset < start) {
+			gint length = event_text_length(event);
+			if (length <= 0) return;
+			observation->span_start += length;
+			observation->span_end += length;
+		} else if (offset < end || (observation->replacement_pending &&
+			offset == observation->replacement_offset)) {
+			gint length = event_text_length(event);
+			if (length <= 0) return;
+			observation->span_end += length;
+			observation->changed = TRUE;
+		}
+		observation->replacement_pending = FALSE;
+	} else {
+		/* Text after the pasted span can belong to a later dictation. */
+		if (offset >= end) {
+			observation->replacement_pending = FALSE;
+			return;
+		}
+		gint length = event_text_length(event);
+		if (length <= 0) return;
+		gint deleted_end = offset + length;
+		if (deleted_end <= start) {
+			observation->span_start -= length;
+			observation->span_end -= length;
+			if (observation->replacement_pending &&
+				deleted_end <= observation->replacement_offset)
+				observation->replacement_offset -= length;
+		} else if (offset < end) {
+			observation->span_start = offset < start ? offset : start;
+			observation->span_end = MAX(observation->span_start, end - length);
+			observation->changed = TRUE;
+			observation->replacement_offset = offset;
+			observation->replacement_pending = TRUE;
+		} else {
+			observation->replacement_pending = FALSE;
+		}
+	}
+	if (observation->changed) observation->last_change = g_get_monotonic_time();
+}
+
+static gboolean edit_observation_input(GIOChannel *channel,
+		GIOCondition condition, gpointer user_data) {
+	EditObservation *observation = user_data;
+	if ((condition & (G_IO_HUP | G_IO_ERR)) != 0)
+		return finish_edit_observation(observation, FALSE);
+	gchar *line = NULL;
+	gsize length = 0;
+	GError *error = NULL;
+	GIOStatus status = g_io_channel_read_line(channel, &line, &length, NULL, &error);
+	if (error != NULL) clear_error(&error);
+	if (status == G_IO_STATUS_EOF || status == G_IO_STATUS_ERROR) {
+		g_free(line);
+		return finish_edit_observation(observation, FALSE);
+	}
+	if (status == G_IO_STATUS_NORMAL && line != NULL) {
+		g_strchomp(line);
+		if (g_strcmp0(line, "arm") == 0) {
+			observation->armed = TRUE;
+			observation->arm_deadline = g_get_monotonic_time() + G_USEC_PER_SEC;
+		} else if (g_strcmp0(line, "begin") == 0) {
+			observation->paste_listening = TRUE;
+		} else if (g_strcmp0(line, "finish") == 0) {
+			g_free(line);
+			return finish_edit_observation(observation, TRUE);
+		} else if (g_strcmp0(line, "cancel") == 0) {
+			g_free(line);
+			return finish_edit_observation(observation, FALSE);
+		}
+	}
+	g_free(line);
+	return G_SOURCE_CONTINUE;
+}
+
+static gboolean edit_observation_tick(gpointer user_data) {
+	EditObservation *observation = user_data;
+	if (observation->finished) return G_SOURCE_REMOVE;
+	gint64 now = g_get_monotonic_time();
+	if (now >= observation->deadline)
+		return finish_edit_observation(observation, TRUE);
+	if (observation->armed && !observation->paste_observed &&
+		observation->arm_deadline != 0 && now >= observation->arm_deadline)
+		return finish_edit_observation(observation, FALSE);
+	if (!observation_target_focused(observation))
+		return finish_edit_observation(observation, TRUE);
+	if (observation->armed && observation->changed &&
+		(now - observation->last_change) >= EDIT_OBSERVATION_IDLE_MS * 1000)
+		return finish_edit_observation(observation, TRUE);
+	return G_SOURCE_CONTINUE;
+}
+
+static int observe_edited_text(int argc, char **argv) {
+	gulong pid_value = 0;
+	gulong window_id = 0;
+	if (argc < 4) return 2;
+	if (g_strcmp0(argv[2], "0") != 0 &&
+		!parse_unsigned_argument(argv[2], G_MAXUINT, &pid_value)) return 2;
+	if (argc >= 4 && argv[3][0] != '\0' &&
+		!parse_unsigned_argument(argv[3], G_MAXULONG, &window_id)) return 2;
+	if (pid_value == 0 && window_id == 0) return 2;
+	if (pid_value == 0) {
+		Display *display = XOpenDisplay(NULL);
+		if (display != NULL) {
+			pid_value = window_pid(display, (Window)window_id);
+			XCloseDisplay(display);
+		}
+		if (pid_value == 0) return 0;
+	}
+	if (window_id == 0) g_setenv("WISPR_FLOW_FOCUSED_PID", argv[2], TRUE);
+	gchar *pasted_text = read_observer_paste_text();
+	if (pasted_text == NULL) return 2;
+	EditObservation observation = {
+		.pid = (guint)pid_value,
+		.window_id = window_id,
+		.pasted_text = pasted_text,
+		.deadline = g_get_monotonic_time() + EDIT_OBSERVATION_TIMEOUT_MS * 1000,
+	};
+	if (window_id != 0 && (gulong)active_x11_window() != window_id) {
+		g_free(pasted_text);
+		return 0;
+	}
+	atspi_set_timeout(75, 75);
+	if (atspi_init() != 0) {
+		g_free(pasted_text);
+		return 0;
+	}
+	AtspiAccessible *desktop = atspi_get_desktop(0);
+	observation.application = desktop == NULL ? NULL :
+		find_application(desktop, observation.pid);
+	if (desktop != NULL) g_object_unref(desktop);
+	if (observation.application == NULL) {
+		atspi_exit();
+		g_free(pasted_text);
+		return 0;
+	}
+	gboolean password_focused = FALSE;
+	observation.text = find_focused_text(observation.application, TRUE, FALSE,
+		&password_focused, &observation.target);
+	GError *error = NULL;
+	if (observation.text == NULL || observation.target == NULL ||
+		password_focused || !observation_target_focused(&observation)) {
+		if (observation.text != NULL) g_object_unref(observation.text);
+		if (observation.target != NULL) g_object_unref(observation.target);
+		g_object_unref(observation.application);
+		atspi_exit();
+		g_free(pasted_text);
+		return 0;
+	}
+	if (ATSPI_OBJECT(observation.target)->path == NULL) {
+		g_object_unref(observation.text);
+		g_object_unref(observation.target);
+		g_object_unref(observation.application);
+		atspi_exit();
+		g_free(pasted_text);
+		return 0;
+	}
+	gint selection_count = atspi_text_get_n_selections(observation.text, &error);
+	AtspiRange *selection = NULL;
+	if (error == NULL && selection_count > 0)
+		selection = atspi_text_get_selection(observation.text, 0, &error);
+	if (error != NULL) {
+		clear_error(&error);
+		if (selection != NULL) g_free(selection);
+		selection = NULL;
+	}
+	if (selection != NULL) {
+		observation.insertion_start = MAX(0, selection->start_offset);
+		observation.selection_end = MAX(observation.insertion_start,
+			selection->end_offset);
+		g_free(selection);
+	} else {
+		observation.insertion_start = atspi_text_get_caret_offset(
+			observation.text, &error);
+		if (error != NULL || observation.insertion_start < 0) {
+			clear_error(&error);
+			g_object_unref(observation.text);
+			g_object_unref(observation.target);
+			g_object_unref(observation.application);
+			atspi_exit();
+			g_free(pasted_text);
+			return 0;
+		}
+		observation.selection_end = observation.insertion_start;
+	}
+	gint original_count = atspi_text_get_character_count(observation.text, &error);
+	if (error != NULL || observation.selection_end > original_count) {
+		clear_error(&error);
+		g_object_unref(observation.text);
+		g_object_unref(observation.target);
+		g_object_unref(observation.application);
+		atspi_exit();
+		g_free(pasted_text);
+		return 0;
+	}
+	observation.listener = atspi_event_listener_new(edit_text_changed,
+		&observation, NULL);
+	if (observation.listener == NULL ||
+		!atspi_event_listener_register_with_app(observation.listener,
+			"object:text-changed:insert", NULL, observation.application, &error) ||
+		!atspi_event_listener_register_with_app(observation.listener,
+			"object:text-changed:delete", NULL, observation.application, &error)) {
+		clear_error(&error);
+		if (observation.listener != NULL) g_object_unref(observation.listener);
+		g_object_unref(observation.text);
+		g_object_unref(observation.target);
+		g_object_unref(observation.application);
+		atspi_exit();
+		g_free(pasted_text);
+		return 0;
+	}
+	observation.loop = g_main_loop_new(NULL, FALSE);
+	GIOChannel *input = g_io_channel_unix_new(STDIN_FILENO);
+	g_io_channel_set_encoding(input, NULL, NULL);
+	g_io_add_watch(input, G_IO_IN | G_IO_HUP | G_IO_ERR,
+		edit_observation_input, &observation);
+	g_timeout_add(100, edit_observation_tick, &observation);
+	fputs("{\"type\":\"ready\"}\n", stdout);
+	fflush(stdout);
+	g_main_loop_run(observation.loop);
+	g_io_channel_unref(input);
+	g_main_loop_unref(observation.loop);
+	atspi_event_listener_deregister(observation.listener,
+		"object:text-changed:insert", NULL);
+	atspi_event_listener_deregister(observation.listener,
+		"object:text-changed:delete", NULL);
+	g_object_unref(observation.listener);
+	g_object_unref(observation.text);
+	g_object_unref(observation.target);
+	g_object_unref(observation.application);
+	atspi_exit();
+	g_free(pasted_text);
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	if (argc >= 2 && strcmp(argv[1], "url") == 0)
 		return print_active_url(argc, argv);
 	if (argc >= 2 && strcmp(argv[1], "ide") == 0)
 		return print_active_ide_context(argc, argv);
+	if (argc >= 2 && strcmp(argv[1], "observe") == 0)
+		return observe_edited_text(argc, argv);
 	if (argc < 2 || (strcmp(argv[1], "context") != 0 &&
 		strcmp(argv[1], "selection") != 0)) {
 		print_context(FALSE, NULL);
@@ -1203,7 +1664,7 @@ int main(int argc, char **argv) {
 
 	gboolean password_focused = FALSE;
 	AtspiText *text = find_focused_text(application, !selection_only,
-		selection_only, &password_focused);
+		selection_only, &password_focused, NULL);
 	TextData *data = text == NULL || password_focused ? NULL : read_context(text, selection_only);
 	if (text != NULL) g_object_unref(text);
 	gboolean same_application = focused_pid() == pid;
