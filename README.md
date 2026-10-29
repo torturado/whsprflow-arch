@@ -73,7 +73,7 @@ del protocolo de teclado virtual y puede no funcionar en GNOME o KDE.
 | Lectura del texto seleccionado | 🟡 Parcial | AT-SPI, sin modificar el portapapeles. Se rechazan selecciones de mas de 10 000 caracteres; falta cobertura por aplicacion. |
 | Polish y comandos sobre una seleccion | 🟡 Parcial | Lectura de seleccion y respuesta de pegado implementadas. Falta validar seleccion → transformacion → sustitucion con una cuenta. |
 | URL y contexto de la pestaña del navegador | ✅ Implementada | AT-SPI obtiene la URL HTTP(S) del documento superior asociado a la pestaña seleccionada; Chromium en Xvfb valida pestañas, dos ventanas, foco en iframe/barra de direcciones y texto/selección; Zen valida iframe y el caso seguro → `data:` → seguro. El cliente 1.6.1297 acepta los tres mensajes. Requiere `useAxContext` y árbol accesible. |
-| Contexto especializado de IDE | ⬜ Pendiente | No se emiten los eventos nativos de contexto de codigo. |
+| Contexto especializado de IDE | ✅ Implementada | VS Code real en Xvfb valida archivo activo, codigo enfocado, cambio de ventana/archivo y preferencia desactivada; el helper envia `CursorContextUpdate` por fd 3 y el cliente oficial 1.6.1297 lo acepta y extrae simbolos de codigo. Requiere `useAxContext` y accesibilidad de VS Code. |
 | Aprender palabras a partir de correcciones | ⬜ Pendiente | No se observan las ediciones posteriores al pegado ni se emite `UpdateEditedText`. |
 | FlowFetch: detectar URL copiadas | ✅ Implementada | Sondeo de `clipboard.readText()` cada 250 ms solo con `flow-fetch.enabled === true` e intervalos activos; no reproduce el contenido preexistente al habilitar o reanudar, conserva el texto URL original y suprime el pegado propio. Xvfb valida el ciclo de vida y el pegado propio; Sway privado valida una copia externa sin foco, el frame fd 3 y el ACK del handler original de 1.6.1297. El runtime base 78525f1 falla al no emitir el evento. No se cambia el flag del servidor: el perfil anonimo no permitio verificar una fila `Links` ni la sincronizacion cloud. |
 
@@ -292,6 +292,16 @@ namespaces del kernel.
   volver a la pestaña segura reaparecio la URL HTTP. Solo se devuelven URL
   HTTP(S); ante un arbol inaccesible, una app sin pestañas de navegador o un
   esquema distinto, el contexto queda vacio.
+- El contexto de codigo requiere `useAxContext` y accesibilidad de VS Code activa
+  con AT-SPI. La prueba de VS Code uso `editor.accessibilitySupport: on` y
+  `--force-renderer-accessibility`.
+  Solo se envia el archivo de la pestaña seleccionada que contiene el editor
+  enfocado y hasta 6000 caracteres alrededor del cursor. No se envia ante una
+  app o ventana distinta, pestañas ambiguas, campos privados o protegidos,
+  metadatos de atributos excesivos, un arbol AT-SPI incompleto o un timeout.
+  El foco de Quick Access no produjo contexto. Se verifico con VS Code en Xvfb;
+  Cursor, VSCodium y la comprobacion
+  Wayland conservan la ruta de soporte, pero no se probaron aqui.
 - La ruta Hyprland comprueba PID y direccion de ventana antes y despues de leer
   AT-SPI. No se pudo verificar en una sesion Wayland aislada: Hyprland 0.56.2 con
   Aquamarine 0.15.1 fallo al crear el backend headless porque no habia un

@@ -11,6 +11,13 @@
 #define MAX_TREE_DEPTH 40
 #define MAX_CONTEXT_CHARS 500
 #define MAX_SELECTION_CHARS 10000
+#define MAX_SENSITIVE_ATTRIBUTES 64
+#define MAX_ATTRIBUTE_BYTES 4096
+#define MAX_IDE_CONTEXT_CHARS 6000
+#define MAX_IDE_FILENAME_CHARS 512
+#define MAX_IDE_FILENAME_BYTES (MAX_IDE_FILENAME_CHARS * 4)
+#define MAX_IDE_APPLICATION_NAME_BYTES 128
+#define MAX_IDE_SELECTED_TABS 32
 #define MAX_URL_TREE_NODES 256
 #define MAX_URL_TREE_DEPTH 40
 #define MAX_URL_DOCUMENTS 32
@@ -22,6 +29,12 @@ typedef struct {
 	AtspiText *text;
 	gint depth;
 } SearchNode;
+
+typedef struct {
+	gchar *file_name;
+	gchar *contents;
+	gboolean screen_reader_mode;
+} IdeContext;
 
 typedef struct {
 	gchar *contents;
@@ -53,21 +66,28 @@ static void clear_error(GError **error) {
 
 static void print_json_string(const gchar *value);
 
-static gboolean has_password_marker(GHashTable *attributes) {
+static gboolean has_sensitive_marker(GHashTable *attributes) {
 	GHashTableIter iter;
 	gpointer key;
 	gpointer value;
 
 	if (attributes == NULL) return FALSE;
+	if (g_hash_table_size(attributes) > MAX_SENSITIVE_ATTRIBUTES) return TRUE;
+	/* Unknown oversized metadata is treated as sensitive without copying it. */
 	g_hash_table_iter_init(&iter, attributes);
 	while (g_hash_table_iter_next(&iter, &key, &value)) {
-		if (key == NULL || value == NULL) continue;
+		if (key == NULL || value == NULL ||
+			strnlen(key, MAX_ATTRIBUTE_BYTES + 1) > MAX_ATTRIBUTE_BYTES ||
+			strnlen(value, MAX_ATTRIBUTE_BYTES + 1) > MAX_ATTRIBUTE_BYTES)
+			return TRUE;
 		gchar *key_lower = g_ascii_strdown(key, -1);
 		gchar *value_lower = g_ascii_strdown(value, -1);
 		gboolean marked = strstr(key_lower, "password") != NULL ||
 			strstr(key_lower, "protected") != NULL ||
+			strstr(key_lower, "private") != NULL ||
 			strstr(value_lower, "password") != NULL ||
-			strstr(value_lower, "protected") != NULL;
+			strstr(value_lower, "protected") != NULL ||
+			strstr(value_lower, "private") != NULL;
 		g_free(key_lower);
 		g_free(value_lower);
 		if (marked) return TRUE;
@@ -75,7 +95,7 @@ static gboolean has_password_marker(GHashTable *attributes) {
 	return FALSE;
 }
 
-static gboolean is_password_field(AtspiAccessible *accessible) {
+static gboolean is_sensitive_field(AtspiAccessible *accessible) {
 	GError *error = NULL;
 	AtspiRole role = atspi_accessible_get_role(accessible, &error);
 	if (error != NULL) {
@@ -89,7 +109,7 @@ static gboolean is_password_field(AtspiAccessible *accessible) {
 		clear_error(&error);
 		return TRUE;
 	}
-	gboolean marked = has_password_marker(attributes);
+	gboolean marked = has_sensitive_marker(attributes);
 	if (attributes != NULL) g_hash_table_unref(attributes);
 	return marked;
 }
@@ -532,7 +552,7 @@ static AtspiText *find_focused_text(AtspiAccessible *application,
 
 		if (focused && (!require_editable || editable) &&
 			atspi_accessible_is_text(node->accessible)) {
-			if (is_password_field(node->accessible)) {
+			if (is_sensitive_field(node->accessible)) {
 				*password_focused = TRUE;
 				g_object_unref(node->accessible);
 				g_free(node);
@@ -641,6 +661,227 @@ static void print_context(gboolean functioning, const TextData *data) {
 	fputs(",\"selectedText\":", stdout);
 	print_json_string(data == NULL ? "" : data->selected);
 	fputs("}\n", stdout);
+}
+
+static gchar *ide_file_name(const gchar *value) {
+	if (value == NULL ||
+		strnlen(value, MAX_IDE_FILENAME_BYTES + 1) > MAX_IDE_FILENAME_BYTES ||
+		!g_utf8_validate(value, -1, NULL) || strstr(value, "://") != NULL)
+		return NULL;
+	gchar *name = g_path_get_basename(value);
+	g_strstrip(name);
+	glong length = g_utf8_strlen(name, -1);
+	const gchar *extension = strrchr(name, '.');
+	if (length <= 0 || length > MAX_IDE_FILENAME_CHARS || extension == NULL ||
+		extension == name || extension[1] == '\0') {
+		g_free(name);
+		return NULL;
+	}
+	for (const gchar *cursor = name; *cursor != '\0'; cursor = g_utf8_next_char(cursor)) {
+		gunichar character = g_utf8_get_char(cursor);
+		if (g_unichar_iscntrl(character) || character == '/' || character == '\\' ||
+			character == ':' || character == '?' || character == '#' || character == '*' ||
+			character == '<' || character == '>' || character == '|' || character == '"') {
+			g_free(name);
+			return NULL;
+		}
+	}
+	for (const guchar *cursor = (const guchar *)extension + 1; *cursor != '\0'; cursor++) {
+		if (!g_ascii_isalnum(*cursor) && *cursor != '_' && *cursor != '-' && *cursor != '+') {
+			g_free(name);
+			return NULL;
+		}
+	}
+	return name;
+}
+
+static gchar *read_ide_text(AtspiText *text) {
+	GError *error = NULL;
+	gint count = atspi_text_get_character_count(text, &error);
+	if (error != NULL || count <= 0) {
+		clear_error(&error);
+		return NULL;
+	}
+	gint caret = atspi_text_get_caret_offset(text, &error);
+	if (error != NULL || caret < 0 || caret > count) {
+		clear_error(&error);
+		return NULL;
+	}
+	gint start = MAX(0, caret - MAX_IDE_CONTEXT_CHARS / 2);
+	gint end = MIN(count, start + MAX_IDE_CONTEXT_CHARS);
+	if (end - start < MAX_IDE_CONTEXT_CHARS && end == count)
+		start = MAX(0, end - MAX_IDE_CONTEXT_CHARS);
+	gchar *contents = atspi_text_get_text(text, start, end, &error);
+	if (error != NULL || contents == NULL || !g_utf8_validate(contents, -1, NULL)) {
+		clear_error(&error);
+		g_free(contents);
+		return NULL;
+	}
+	return contents;
+}
+
+static IdeContext *read_ide_context(AtspiAccessible *window) {
+	GQueue queue = G_QUEUE_INIT;
+	SearchNode *initial = g_new0(SearchNode, 1);
+	initial->accessible = g_object_ref(window);
+	g_queue_push_tail(&queue, initial);
+	guint visited = 0;
+	gboolean complete = TRUE;
+	gboolean protected_focus = FALSE;
+	gboolean multiple_focused_editors = FALSE;
+	gboolean screen_reader_mode = FALSE;
+	AtspiAccessible *focused_accessible = NULL;
+	AtspiText *focused_text = NULL;
+	gchar *focused_name = NULL;
+	GPtrArray *selected_tabs = g_ptr_array_new_with_free_func(g_free);
+
+	while (!g_queue_is_empty(&queue) && visited < MAX_TREE_NODES) {
+		SearchNode *node = g_queue_pop_head(&queue);
+		visited++;
+		GError *error = NULL;
+		AtspiRole role = atspi_accessible_get_role(node->accessible, &error);
+		if (error != NULL) {
+			clear_error(&error);
+			complete = FALSE;
+			g_object_unref(node->accessible);
+			g_free(node);
+			break;
+		}
+		AtspiStateSet *states = atspi_accessible_get_state_set(node->accessible);
+		gboolean focused = state_contains(states, ATSPI_STATE_FOCUSED);
+		gboolean editable = state_contains(states, ATSPI_STATE_EDITABLE);
+		gboolean selected = state_contains(states, ATSPI_STATE_SELECTED);
+		if (states != NULL) g_object_unref(states);
+
+		if (focused && editable && atspi_accessible_is_text(node->accessible)) {
+			if (is_sensitive_field(node->accessible)) {
+				protected_focus = TRUE;
+			} else if (focused_accessible != NULL) {
+				multiple_focused_editors = TRUE;
+			} else {
+				focused_accessible = g_object_ref(node->accessible);
+				focused_text = atspi_accessible_get_text_iface(node->accessible);
+				focused_name = atspi_accessible_get_name(node->accessible, &error);
+				if (error != NULL) {
+					clear_error(&error);
+					complete = FALSE;
+				}
+			}
+		}
+
+		if (role == ATSPI_ROLE_PAGE_TAB && selected) {
+			if (selected_tabs->len >= MAX_IDE_SELECTED_TABS) {
+				complete = FALSE;
+			} else {
+				gchar *tab_name = atspi_accessible_get_name(node->accessible, &error);
+				if (error != NULL) {
+					clear_error(&error);
+					complete = FALSE;
+				} else {
+					gchar *file_name = ide_file_name(tab_name);
+					if (file_name != NULL) g_ptr_array_add(selected_tabs, file_name);
+				}
+				g_free(tab_name);
+			}
+		} else if (role == ATSPI_ROLE_BUTTON) {
+			gchar *name = atspi_accessible_get_name(node->accessible, &error);
+			static const gchar screen_reader_name[] = "Screen Reader Optimized";
+			if (error != NULL) clear_error(&error);
+			else if (name != NULL &&
+				strnlen(name, sizeof(screen_reader_name)) == sizeof(screen_reader_name) - 1 &&
+				memcmp(name, screen_reader_name, sizeof(screen_reader_name) - 1) == 0)
+				screen_reader_mode = TRUE;
+			g_free(name);
+		}
+
+		gint children = atspi_accessible_get_child_count(node->accessible, &error);
+		if (error != NULL) {
+			clear_error(&error);
+			complete = FALSE;
+			children = 0;
+		}
+		if (node->depth >= MAX_TREE_DEPTH && children > 0) complete = FALSE;
+		if (children > 0 && node->depth < MAX_TREE_DEPTH) {
+			gint remaining = MAX_TREE_NODES - visited - (gint)queue.length;
+			if (children > remaining) {
+				complete = FALSE;
+				children = remaining;
+			}
+			for (gint index = 0; index < children; index++) {
+				AtspiAccessible *child = atspi_accessible_get_child_at_index(
+					node->accessible, index, &error);
+				if (error != NULL) {
+					clear_error(&error);
+					complete = FALSE;
+					continue;
+				}
+				if (child == NULL) {
+					complete = FALSE;
+					continue;
+				}
+				SearchNode *next = g_new0(SearchNode, 1);
+				next->accessible = child;
+				next->depth = node->depth + 1;
+				g_queue_push_tail(&queue, next);
+			}
+		}
+		g_object_unref(node->accessible);
+		g_free(node);
+	}
+	if (!g_queue_is_empty(&queue)) complete = FALSE;
+	while (!g_queue_is_empty(&queue)) {
+		SearchNode *node = g_queue_pop_head(&queue);
+		g_object_unref(node->accessible);
+		g_free(node);
+	}
+
+	IdeContext *context = g_new0(IdeContext, 1);
+	if (complete && !protected_focus && !multiple_focused_editors &&
+		focused_accessible != NULL && focused_text != NULL && focused_name != NULL) {
+		gchar *editor_file = ide_file_name(focused_name);
+		guint matching_tabs = 0;
+		if (editor_file != NULL) {
+			for (guint index = 0; index < selected_tabs->len; index++) {
+				if (g_strcmp0(editor_file, g_ptr_array_index(selected_tabs, index)) == 0)
+					matching_tabs++;
+			}
+		}
+		if (matching_tabs == 1) {
+			context->contents = read_ide_text(focused_text);
+			if (context->contents != NULL && context->contents[0] != '\0') {
+				context->file_name = editor_file;
+				context->screen_reader_mode = screen_reader_mode;
+				editor_file = NULL;
+			}
+		}
+		g_free(editor_file);
+	}
+
+	if (focused_accessible != NULL) g_object_unref(focused_accessible);
+	if (focused_text != NULL) g_object_unref(focused_text);
+	g_free(focused_name);
+	g_ptr_array_unref(selected_tabs);
+	return context;
+}
+
+static void print_ide_context(const IdeContext *context) {
+	fputs("{\"fileNames\":[", stdout);
+	if (context != NULL && context->file_name != NULL)
+		print_json_string(context->file_name);
+	fputs("],\"textAreaContents\":[", stdout);
+	if (context != NULL && context->contents != NULL)
+		print_json_string(context->contents);
+	fputs("]", stdout);
+	if (context != NULL && context->screen_reader_mode)
+		fputs(",\"screenReaderMode\":true", stdout);
+	fputs("}\n", stdout);
+}
+
+static void free_ide_context(IdeContext *context) {
+	if (context == NULL) return;
+	g_free(context->file_name);
+	g_free(context->contents);
+	g_free(context);
 }
 
 static void print_selection(const gchar *selected) {
@@ -752,6 +993,94 @@ static gboolean parse_unsigned_argument(const gchar *value, gulong maximum,
 	return TRUE;
 }
 
+static gboolean is_ide_application(AtspiAccessible *application) {
+	GError *error = NULL;
+	gchar *name = atspi_accessible_get_name(application, &error);
+	if (error != NULL || name == NULL ||
+		strnlen(name, MAX_IDE_APPLICATION_NAME_BYTES) >= MAX_IDE_APPLICATION_NAME_BYTES) {
+		clear_error(&error);
+		g_free(name);
+		return FALSE;
+	}
+	gchar *normalized = g_ascii_strdown(name, -1);
+	g_strstrip(normalized);
+	static const gchar *const supported_names[] = {
+		"code", "code - insiders", "code - oss", "codium", "com.todesktop.230313mzl4w4u92",
+		"cursor", "vscodium",
+	};
+	gboolean supported = FALSE;
+	for (guint index = 0; index < G_N_ELEMENTS(supported_names); index++) {
+		if (g_strcmp0(normalized, supported_names[index]) == 0) {
+			supported = TRUE;
+			break;
+		}
+	}
+	g_free(normalized);
+	g_free(name);
+	return supported;
+}
+
+static int print_active_ide_context(int argc, char **argv) {
+	gulong requested_pid_value = 0;
+	gulong requested_window = 0;
+	if (argc >= 3 && argv[2][0] != '\0' &&
+		!parse_unsigned_argument(argv[2], G_MAXUINT, &requested_pid_value)) {
+		print_ide_context(NULL);
+		return 0;
+	}
+	if (argc >= 4 && argv[3][0] != '\0' &&
+		!parse_unsigned_argument(argv[3], G_MAXULONG, &requested_window)) {
+		print_ide_context(NULL);
+		return 0;
+	}
+	guint requested_pid = (guint)requested_pid_value;
+	guint pid = requested_pid;
+	if (requested_window != 0) {
+		if ((gulong)active_x11_window() != requested_window) {
+			print_ide_context(NULL);
+			return 0;
+		}
+		guint current_pid = focused_x11_pid();
+		if (current_pid == 0 || (requested_pid != 0 && current_pid != requested_pid)) {
+			print_ide_context(NULL);
+			return 0;
+		}
+		pid = current_pid;
+	} else if (pid == 0) {
+		pid = focused_pid();
+	}
+	if (pid == 0) {
+		print_ide_context(NULL);
+		return 0;
+	}
+
+	atspi_set_timeout(75, 75);
+	if (atspi_init() != 0) {
+		print_ide_context(NULL);
+		return 0;
+	}
+	AtspiAccessible *desktop = atspi_get_desktop(0);
+	AtspiAccessible *application = desktop == NULL ? NULL : find_application(desktop, pid);
+	if (desktop != NULL) g_object_unref(desktop);
+	if (application == NULL || !is_ide_application(application)) {
+		if (application != NULL) g_object_unref(application);
+		atspi_exit();
+		print_ide_context(NULL);
+		return 0;
+	}
+	AtspiAccessible *window = find_active_window(application);
+	IdeContext *context = window == NULL ? NULL : read_ide_context(window);
+	if (window != NULL) g_object_unref(window);
+	gboolean same_focus = requested_window != 0
+		? (gulong)active_x11_window() == requested_window && focused_x11_pid() == pid
+		: requested_pid != 0 || active_x11_pid() == pid;
+	print_ide_context(same_focus ? context : NULL);
+	free_ide_context(context);
+	g_object_unref(application);
+	atspi_exit();
+	return 0;
+}
+
 static int print_active_url(int argc, char **argv) {
 	gulong requested_pid_value = 0;
 	gulong requested_window = 0;
@@ -813,6 +1142,8 @@ static int print_active_url(int argc, char **argv) {
 int main(int argc, char **argv) {
 	if (argc >= 2 && strcmp(argv[1], "url") == 0)
 		return print_active_url(argc, argv);
+	if (argc >= 2 && strcmp(argv[1], "ide") == 0)
+		return print_active_ide_context(argc, argv);
 	if (argc < 2 || (strcmp(argv[1], "context") != 0 &&
 		strcmp(argv[1], "selection") != 0)) {
 		print_context(FALSE, NULL);

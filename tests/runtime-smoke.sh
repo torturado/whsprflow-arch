@@ -120,7 +120,9 @@ deadline=$((SECONDS + 90))
 while ((SECONDS < deadline)); do
 	kill -0 "$app_pid" 2>/dev/null || fail 'Electron termino durante el arranque'
 	if result="$(timeout 5 node "$root/tests/inspect-main.mjs" "$endpoint" "$state" 2>/dev/null)" \
-			&& [[ $result == *'"helperReady":true'* ]]; then
+			&& [[ $result == *'"helperReady":true'* ]] \
+			&& grep -qE '"(Wispr Flow|Flow Hub|Hub)"' <<< "$result" \
+			&& grep -qE '"(Flow Status Indicator|Status)"' <<< "$result"; then
 		ready="$result"
 		break
 	fi
