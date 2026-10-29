@@ -34,6 +34,84 @@ el PKGBUILD lo descargan del CDN oficial de Wispr y exigen su SHA-256, fijado en
 Wispr no publica ni soporta oficialmente una version Linux. El resultado es un
 port comunitario y puede romperse con una futura actualizacion del servicio.
 
+## Compatibilidad y progreso
+
+Referencia: **Wispr Flow 1.6.1297**, revisada el **29 de octubre de 2026**.
+La tabla refleja el codigo integrado en `main`. Es un seguimiento manual de
+funciones; no expresa un porcentaje de paridad con macOS o Windows.
+El objetivo principal es Arch x86_64 con Hyprland; el pegado Wayland depende
+del protocolo de teclado virtual y puede no funcionar en GNOME o KDE.
+
+| Estado | Significado |
+|---|---|
+| ✅ Implementada | La integracion Linux esta en `main`; la columna de verificacion indica hasta donde se ha probado. |
+| 🟡 Parcial | Hay soporte, con limitaciones conocidas o partes del flujo pendientes. |
+| ⬜ Pendiente | Falta la integracion Linux o hay una limitacion de plataforma. |
+| 🔎 Sin verificar | Se conserva la funcion del cliente oficial, sin una validacion especifica de extremo a extremo en Linux. |
+
+### Dictado y escritorio
+
+| Funcion | Estado | Verificacion y trabajo pendiente |
+|---|---|---|
+| Flow Hub, preferencias y datos locales | ✅ Implementada | CI arranca el cliente, comprueba ventanas, migraciones y cierre limpio. |
+| Microfono y dictado | ✅ Implementada | Se conserva la ruta de audio y ASR de Wispr. CI no valida una transcripcion autenticada. |
+| Atajo para iniciar y terminar el dictado | ✅ Implementada | Portal y binds de Hyprland; XGrabKey en X11. Falta validar el flujo completo en la sesion de escritorio. |
+| Mantener pulsado para dictar (PTT) | ✅ Implementada | Se manejan pulsacion y liberacion. Falta la comprobacion de extremo a extremo en el escritorio. |
+| Pegado y resultado de insercion | ✅ Implementada | `wtype` y `wl-copy` en Wayland; XTest en X11; se emite `PasteOutcome`. Falta verificar el pegado real en aplicaciones. |
+| Pegado en terminales | ✅ Implementada | Usa Ctrl+Shift+V en terminales conocidos. Falta verificarlo por terminal. |
+| Sonidos de inicio y fin | ✅ Implementada | Eventos del helper comprobados con el cliente; respetan la preferencia de sonidos. |
+| Indicador flotante de dictado | 🟡 Parcial | Integracion con Hyprland; en Wayland deja pasar el raton y no admite clics. |
+| Cancelar con Esc y deshacer desde otra app | 🟡 Parcial | Estas acciones no tienen atajos globales; requieren Flow enfocado. |
+| Tecla Fn como atajo | ⬜ Pendiente | El firmware suele ocultarla a Linux. Se sustituyen los valores iniciales por Ctrl+Alt; no hay soporte general de Fn. |
+
+### Contexto y edicion
+
+| Funcion | Estado | Verificacion y trabajo pendiente |
+|---|---|---|
+| Identidad de la app activa | ✅ Implementada | Hyprland y X11 aportan app, ventana y PID; se informa al iniciar el dictado. |
+| Contexto del campo y posicion del cursor | 🟡 Parcial | AT-SPI probado en aplicaciones aisladas; depende de que la app exponga accesibilidad y de `useAxContext`. |
+| Lectura del texto seleccionado | 🟡 Parcial | AT-SPI, sin modificar el portapapeles. Se rechazan selecciones de mas de 10 000 caracteres; falta cobertura por aplicacion. |
+| Polish y comandos sobre una seleccion | 🟡 Parcial | Lectura de seleccion y respuesta de pegado implementadas. Falta validar seleccion → transformacion → sustitucion con una cuenta. |
+| URL y contexto de la pestaña del navegador | ⬜ Pendiente | No se obtiene la URL; limita el contexto y las reglas por sitio web. |
+| Contexto especializado de IDE | ⬜ Pendiente | No se emiten los eventos nativos de contexto de codigo. |
+| Aprender palabras a partir de correcciones | ⬜ Pendiente | No se observan las ediciones posteriores al pegado ni se emite `UpdateEditedText`. |
+| FlowFetch: detectar URL copiadas | ⬜ Pendiente | No se emite `ClipboardChanged`; tambien depende de los flags de Wispr. |
+
+### Audio y reuniones
+
+| Funcion | Estado | Verificacion y trabajo pendiente |
+|---|---|---|
+| Pausar musica al dictar y restaurarla | ✅ Implementada | MPRIS probado con reproductor privado, fallos transitorios y cambios manuales observados. Requiere un reproductor compatible. |
+| Silenciar otras apps al dictar y restaurarlas | ✅ Implementada | PipeWire-Pulse privado probado; excluye Flow y streams con rol de comunicacion. |
+| Notetaker iniciado manualmente | ✅ Implementada | Integrado mediante [PR #2](https://github.com/torturado/whsprflow-arch/pull/2), con CI y revision aprobados. Falta probar una reunion autenticada y su resultado en el servidor. |
+| Captura del audio del sistema para reuniones | ✅ Implementada | PCM real comprobado en un servidor de audio privado y limpieza comprobada. Requiere `pactl`, `parec` y un monitor de salida predeterminada. |
+| Detectar reuniones automaticamente | ⬜ Pendiente | Sin deteccion por navegador, llamada nativa o uso del microfono. |
+| Detener Notetaker al terminar la llamada | ⬜ Pendiente | No hay seguimiento nativo del ciclo de vida de la llamada; usar el control manual. |
+| Identificar hablantes mediante la app de reuniones | ⬜ Pendiente | Sin eventos nativos de hablante o fuente; no presupone el resultado de la diarizacion del servidor. |
+| Publicar el aviso de consentimiento en el chat | ⬜ Pendiente | Sin integracion con el chat de la reunion. Las pantallas y puertas de consentimiento de Wispr se conservan. |
+| Vincular y colocar ventanas de reuniones | ⬜ Pendiente | Sin integracion nativa con la ventana de Zoom, Meet o Teams. |
+| Avisos nativos de codec y recuperacion de dispositivos | 🟡 Parcial | El renderer conserva sus eventos de dispositivos; faltan las notificaciones nativas de interrupcion y cambios Bluetooth. |
+
+### Cliente oficial y servicios cloud
+
+| Funcion | Estado | Verificacion y trabajo pendiente |
+|---|---|---|
+| Login, cuenta y suscripcion | 🔎 Sin verificar | Callback `wispr-flow:` integrado; falta repetir el flujo autenticado completo con esta version. |
+| Historial y sincronizacion | 🔎 Sin verificar | Se conserva la implementacion oficial; falta validar lectura, escritura y sincronizacion con una cuenta. |
+| Diccionario manual | 🔎 Sin verificar | Se conserva la interfaz oficial; falta comprobar que las palabras guardadas se aplican al dictado. |
+| Idiomas y formato automatico del texto | 🔎 Sin verificar | Dependen del cliente y los servicios de Wispr; falta una comprobacion por funcion e idioma. |
+| Extensiones nativas, paneles flotantes y dispositivos BLE | ⬜ Pendiente | Sin implementacion Linux; algunas son exclusivas de macOS y no forman parte de la paridad con Windows. |
+
+**Siguiente validacion:** dictado, PTT y pegado en el escritorio; despues Polish
+sobre una seleccion y una reunion manual de principio a fin. Las pruebas de
+audio privado y el arranque de CI no verifican esos recorridos autenticados.
+
+Al cambiar una funcion, actualizar su estado, la evidencia y el trabajo pendiente
+en esta tabla, junto con la fecha y la version de referencia. El inventario tecnico
+del protocolo y las limitaciones por toolkit estan en
+[docs/helper-contract.md](docs/helper-contract.md); sus recuentos de mensajes no
+equivalen a un porcentaje de funciones compatibles.
+
 ## Requisitos
 
 - Arch Linux x86_64 actualizado.
