@@ -383,7 +383,7 @@ un tipo helper→app. A no implementa `StoreFocusedAppAndElement` ni
 
 | Helper | impl | stub | ausente |
 |---|---|---|---|
-| A | 16 (incluye dos parciales) | 10 | 27 |
+| A | 19 (incluye dos parciales) | 7 | 27 |
 | B | 11 | 42 (todo `ACK`) | 0 |
 | kukapu histórico (B parcheado) | 11 | 42 | 0 |
 | Windows (referencia, handler con nombre) | 37 | — | 16 sin handler con nombre (en su mayoría solo macOS, inferido) |
@@ -392,9 +392,9 @@ un tipo helper→app. A no implementa `StoreFocusedAppAndElement` ni
   DictationStop (parcial: medios y sonido), PasteText, SimulateKeyPress, GetActiveAppInfo,
   GetAppInfo, GetTextBoxInfo, GetSelectedTextViaCopy, GetDeviceInfo,
   GetMicrophonePrivacyStatus, GetAccessibilityStatus, RequestAccessibilityPermission
-  y HelperAppShutdown.
-- **A stub**: UpdateFeatureFlags, StartAccessibilityServices, StartAllIntervals,
-  StopAllIntervals, RecordingStarted, CancelPaste, GetHardwareInfo,
+  y HelperAppShutdown; UpdateFeatureFlags, StartAllIntervals y StopAllIntervals
+  controlan el monitor de FlowFetch.
+- **A stub**: StartAccessibilityServices, RecordingStarted, CancelPaste, GetHardwareInfo,
   GetMicrophoneHolders, SetMicrophoneHoldersMonitor y GetSystemAudioStatus.
 - **B impl**: IsReady, PasteText, SimulateKeyPress, GetActiveAppInfo, GetAppInfo,
   GetRunningApps, GetSelectedTextViaCopy, GetAccessibilityStatus,
@@ -462,7 +462,7 @@ Windows tiene un `Send<Tipo>Request` explícito (**sí**), sólo el tipo en su m
 | 22 | AudioInterruptionEvent | Hub `handleNativeAudioInterruption` (recuperar el micro al perder el dispositivo) | modelo | ausente | ausente | ausente |
 | 23 | FocusModeBlocked | Notificación «You’re in a Flow state — Blocking X» | modelo | ausente | ausente | ausente |
 | 24–27 | BLEAudioData, BLEControl, BLEConnectionState, BlePairResult | Anillo BLE: audio, control, conexión y emparejado | no / modelo | ausente | ausente | ausente |
-| 28 | ClipboardChanged | El handler `ClipboardChanged` entrega `payload.text` al consumidor FlowFetch; este requiere su flag oficial y conserva sus filtros de privacidad | impl: handler original de 1.6.1297 | impl: sondeo de texto cada 250 ms mientras `flow-fetch` y los intervalos estén activos; emite el texto URL original por fd 3. La prueba comprueba el frame y el `HelperAPIResponse` ACK con el mismo UUID | ausente |
+| 28 | ClipboardChanged | El handler `ClipboardChanged` entrega `payload.text` al consumidor FlowFetch; este requiere su flag oficial y conserva sus filtros de privacidad | modelo | impl: sondeo de texto cada 250 ms mientras `flow-fetch` y los intervalos estén activos; emite el texto URL original por fd 3. La prueba comprueba el frame y el `HelperAPIResponse` ACK con el mismo UUID | ausente | ausente |
 | 29–30 | MeetingSpeakerChange, MeetingSpeakerSourceReport | Hablantes en la reunión (notetaker) | sí | ausente | ausente | ausente |
 | 31 | AccessibilityWalkTelemetry | Métricas de recorridos AX | modelo | ausente | ausente | ausente |
 | 32–35 | GoogleMeetAudioDeviceChanged, GoogleMeetMicrophoneMuteChanged, ZoomMeetingAudioChanged, TeamsMeetingAudioChanged | Estado del micro y de los dispositivos en la reunión | modelo/sí | ausente | ausente | ausente |
@@ -491,7 +491,7 @@ separado en X11.
 
 | Helper | impl | emulado en el main | ausente |
 |---|---|---|---|
-| A | 8 (KeypressEvent, AppInfoUpdate, TextBoxInfo al recibir DictationStart, PasteOutcome, los dos sonidos cuando están habilitados e IsMediaPlayingUpdate) | 0 | 40 |
+| A | 8 (KeypressEvent, AppInfoUpdate, TextBoxInfo al recibir DictationStart, PasteOutcome, los dos sonidos cuando están habilitados, IsMediaPlayingUpdate y ClipboardChanged) | 0 | 40 |
 | B | 2 (KeypressEvent, AppInfoUpdate condicionado) | 0 | 46 |
 | kukapu histórico | 2 (de B) | 2 sonidos en 1.6.957; **0 en 1.6.1264** | 46 |
 | Windows (referencia) | 26 con emisor explícito | — | — |
