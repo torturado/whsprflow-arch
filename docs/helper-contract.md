@@ -1,5 +1,9 @@
 # Contrato IPC app ↔ helper nativo (Wispr Flow 1.6.1264)
 
+Las filas `UpdateFeatureFlags`, `StartAllIntervals`/`StopAllIntervals` y
+`ClipboardChanged` se revalidaron contra Wispr Flow 1.6.1297 el 29 de octubre de
+2026. El resto del inventario mantiene la referencia indicada en cada sección.
+
 Inventario del contrato entre el proceso principal de Electron de Wispr Flow
 1.6.1264 y su helper nativo (en Windows, `Release/Wispr Flow Helper.exe`, .NET),
 junto con su grado de cobertura en tres helpers de Linux:
@@ -330,9 +334,9 @@ la app usa el default o registra el fallo).
 |---|---|---|---|---|---|---|
 | IsReady | `checkIfHelperServiceIsReady` en el arranque (1 s y luego 10 s); keepalive cada 2 s de silencio | `ACK` (+`HelperLaunchTiming`, `TapState` opcionales) → `{ready:false}`; sin respuestas durante 15 s, relanzamiento | sí | sí | impl: `handle()`, caso `IsReady` | impl :147 |
 | UpdateShortcuts | 7 sitios: cambios de atajos, arranque (`sendHelperRequest)("UpdateShortcuts")`) | fire-and-forget | sí | sí | impl: `configureShortcuts()` registra atajos portal/Hyprland/X11 | stub (ACK; B captura todas las teclas por evdev/XInput2 y no lo necesita) |
-| UpdateFeatureFlags | `updateHelperFeatureFlags` (arranque y cambio de flags) | fire-and-forget | sí | sí | stub: caso `UpdateFeatureFlags` | stub |
+| UpdateFeatureFlags | `updateHelperFeatureFlags` (arranque y cambio de flags) | fire-and-forget | sí | sí | impl: `handle()` activa FlowFetch solo si `payload.featureFlags["flow-fetch"].enabled === true`; inicia el sondeo si los intervalos están activos | stub |
 | StartAccessibilityServices | arranque y login (`ei.RA.helper.ready?((0,bi.sendHelperRequest)("StartAccessibilityServices")`) | fire-and-forget | sí | sí | stub: caso `StartAccessibilityServices` | stub :238 |
-| StartAllIntervals / StopAllIntervals | `startHelperIntervalsRequest` / `stopHelperIntervalsRequest` (estado activo o suspendido del sistema) | `ACK` → `false`; 10 s | sí | sí | stub: casos `StartAllIntervals` y `StopAllIntervals` | stub (ACK) |
+| StartAllIntervals / StopAllIntervals | `startHelperIntervalsRequest` / `stopHelperIntervalsRequest` (estado activo o suspendido del sistema) | `ACK` → `false`; 10 s | sí | sí | impl: la transición a activo crea un timer y toma el portapapeles actual como baseline; un inicio duplicado no crea otro timer. Stop limpia el timer y el baseline | stub (ACK) |
 | HelperAppShutdown | `sendHelperShutdownRequest` (salida) | `ACK` | sí | sí | impl: caso `HelperAppShutdown` | impl :279 |
 | CheckStaleKeys | servicio de teclado: limpieza de teclas «pegadas» (`CheckStaleKeys:{payload:{keycodes:e}}},500)`) | `StaleKeysResponse`; 500 ms; si falla, se conservan las teclas | sí | sí | impl: caso `CheckStaleKeys` (set `pressed`) | impl :260 (EVIOCGKEY/QueryKeymap) |
 | DictationStart | inicio de dictado (`sendHelperRequest)("DictationStart",{includeOffscreen`) | fire-and-forget. **En Windows dispara el sonido de inicio, el silencio de medios y el push `TextBoxInfo`** | sí | sí | impl: caso `DictationStart` emite `AppInfoUpdate`, `TextBoxInfo`, sonido si está habilitado y refresco de medios | stub (ACK) |
@@ -379,7 +383,7 @@ un tipo helper→app. A no implementa `StoreFocusedAppAndElement` ni
 
 | Helper | impl | stub | ausente |
 |---|---|---|---|
-| A | 16 (incluye dos parciales) | 10 | 27 |
+| A | 19 (incluye dos parciales) | 7 | 27 |
 | B | 11 | 42 (todo `ACK`) | 0 |
 | kukapu histórico (B parcheado) | 11 | 42 | 0 |
 | Windows (referencia, handler con nombre) | 37 | — | 16 sin handler con nombre (en su mayoría solo macOS, inferido) |
@@ -388,9 +392,9 @@ un tipo helper→app. A no implementa `StoreFocusedAppAndElement` ni
   DictationStop (parcial: medios y sonido), PasteText, SimulateKeyPress, GetActiveAppInfo,
   GetAppInfo, GetTextBoxInfo, GetSelectedTextViaCopy, GetDeviceInfo,
   GetMicrophonePrivacyStatus, GetAccessibilityStatus, RequestAccessibilityPermission
-  y HelperAppShutdown.
-- **A stub**: UpdateFeatureFlags, StartAccessibilityServices, StartAllIntervals,
-  StopAllIntervals, RecordingStarted, CancelPaste, GetHardwareInfo,
+  y HelperAppShutdown; UpdateFeatureFlags, StartAllIntervals y StopAllIntervals
+  controlan el monitor de FlowFetch.
+- **A stub**: StartAccessibilityServices, RecordingStarted, CancelPaste, GetHardwareInfo,
   GetMicrophoneHolders, SetMicrophoneHoldersMonitor y GetSystemAudioStatus.
 - **B impl**: IsReady, PasteText, SimulateKeyPress, GetActiveAppInfo, GetAppInfo,
   GetRunningApps, GetSelectedTextViaCopy, GetAccessibilityStatus,
@@ -458,7 +462,7 @@ Windows tiene un `Send<Tipo>Request` explícito (**sí**), sólo el tipo en su m
 | 22 | AudioInterruptionEvent | Hub `handleNativeAudioInterruption` (recuperar el micro al perder el dispositivo) | modelo | ausente | ausente | ausente |
 | 23 | FocusModeBlocked | Notificación «You’re in a Flow state — Blocking X» | modelo | ausente | ausente | ausente |
 | 24–27 | BLEAudioData, BLEControl, BLEConnectionState, BlePairResult | Anillo BLE: audio, control, conexión y emparejado | no / modelo | ausente | ausente | ausente |
-| 28 | ClipboardChanged | FlowFetch registra las URL copiadas (flag `flow-fetch`) | modelo | ausente | ausente | ausente |
+| 28 | ClipboardChanged | El handler `ClipboardChanged` entrega `payload.text` al consumidor FlowFetch; este requiere su flag oficial y conserva sus filtros de privacidad | modelo | impl: sondeo de texto cada 250 ms mientras `flow-fetch` y los intervalos estén activos; emite el texto URL original por fd 3. La prueba comprueba el frame y el `HelperAPIResponse` ACK con el mismo UUID | ausente | ausente |
 | 29–30 | MeetingSpeakerChange, MeetingSpeakerSourceReport | Hablantes en la reunión (notetaker) | sí | ausente | ausente | ausente |
 | 31 | AccessibilityWalkTelemetry | Métricas de recorridos AX | modelo | ausente | ausente | ausente |
 | 32–35 | GoogleMeetAudioDeviceChanged, GoogleMeetMicrophoneMuteChanged, ZoomMeetingAudioChanged, TeamsMeetingAudioChanged | Estado del micro y de los dispositivos en la reunión | modelo/sí | ausente | ausente | ausente |
@@ -472,11 +476,22 @@ Windows tiene un `Send<Tipo>Request` explícito (**sí**), sólo el tipo en su m
 | 44–46 | NativeCallSnapshotCompleted, NativeDropWitnessReport, HolderClickObserved | Llamadas nativas (reuniones) | sí/modelo/sí | ausente | ausente | ausente |
 | 47–48 | FnFallbackEvent, FnListenerReport | Tecla Fn de Apple (macOS) | modelo | ausente | ausente | ausente |
 
+La prueba Xvfb valida el ciclo de vida y el pegado propio; la ejecución Sway
+privada valida una copia externa sin foco. En ambas se correlaciona el frame
+`ClipboardChanged` de fd 3 con el `HelperAPIResponse` ACK del handler original.
+Las solicitudes de control del helper se envían por el framing real para probar
+las puertas locales; no se modifica la cuenta ni el flag del servidor. El perfil
+anónimo no inicializó el consumidor FlowFetch por ese flag, así que la prueba no
+afirma que haya creado una fila `Links` ni que haya sincronizado datos cloud. El
+Sway privado no ofrece XDG Desktop Portal: la prueba Wayland cubre el
+portapapeles sin foco, mientras que el registro real de atajos se comprueba por
+separado en X11.
+
 ### 3.1 Recuento helper→app (48 tipos)
 
 | Helper | impl | emulado en el main | ausente |
 |---|---|---|---|
-| A | 8 (KeypressEvent, AppInfoUpdate, TextBoxInfo al recibir DictationStart, PasteOutcome, los dos sonidos cuando están habilitados e IsMediaPlayingUpdate) | 0 | 40 |
+| A | 8 (KeypressEvent, AppInfoUpdate, TextBoxInfo al recibir DictationStart, PasteOutcome, los dos sonidos cuando están habilitados, IsMediaPlayingUpdate y ClipboardChanged) | 0 | 40 |
 | B | 2 (KeypressEvent, AppInfoUpdate condicionado) | 0 | 46 |
 | kukapu histórico | 2 (de B) | 2 sonidos en 1.6.957; **0 en 1.6.1264** | 46 |
 | Windows (referencia) | 26 con emisor explícito | — | — |
@@ -673,12 +688,7 @@ tampoco las implementa (inferido, §1.5).
     - *Mecanismo*: eventos de PipeWire o WirePlumber (`pactl subscribe`, perfiles BlueZ).
     - *Esfuerzo*: M. *Riesgo*: bajo. *Valor*: bajo.
 
-11. **FlowFetch** (`ClipboardChanged`).
-    - *Qué se pierde*: el registro de las URL copiadas; además depende de un flag.
-    - *Mecanismo*: `wl-paste --watch` o XFixes `SelectionNotify`.
-    - *Esfuerzo*: S. *Riesgo*: privacidad (monitorizar el portapapeles).
-
-12. **Diagnóstico y analítica** (`GetDeviceInfo` en B, `PasteAnalytics`,
+11. **Diagnóstico y analítica** (`GetDeviceInfo` en B, `PasteAnalytics`,
     `PasteBlocked`, `TrackAnalyticsEvent`, `HardwareInfoUpdate`).
     - *Qué se pierde*: sólo telemetría y la promo de ratón. B provoca 6 sondeos
       inútiles de `GetDeviceInfo` en cada arranque.
