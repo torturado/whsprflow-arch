@@ -1,0 +1,57 @@
+name: CI
+
+# Builds the AUR package from the pinned sources in a clean Arch container,
+# runs its check(), starts the result headless and lints the scripts.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install git and Python
+        run: pacman -Syu --noconfirm --needed git python
+
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Install package and test dependencies
+        run: |
+          pacman -S --noconfirm --needed dbus desktop-file-utils namcap shellcheck \
+            xorg-server-xvfb $(sed -n 's/^\t\(make\)\?depends = //p' packaging/aur/.SRCINFO)
+          useradd --create-home builder
+          install -d -o builder /var/cache/whsprflow-arch
+          chown -R builder: "$GITHUB_WORKSPACE"
+
+      - name: Cache pinned downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /var/cache/whsprflow-arch
+          key: sources-${{ hashFiles('sources.env') }}
+
+      - name: Lint shell scripts
+        run: |
+          shellcheck -x install.sh uninstall.sh bin/wispr-flow bin/wispr-flow-configure \
+            scripts/assemble-app.sh scripts/ci-build.sh tests/smoke.sh tests/runtime-smoke.sh \
+            runtime/helper-launcher
+
+      - name: Smoke tests
+        run: runuser -u builder -- tests/smoke.sh
+
+      - name: Build, check and start the package
+        run: |
+          chown -R builder: /var/cache/whsprflow-arch
+          runuser -u builder -- env SRCDEST=/var/cache/whsprflow-arch \
+            scripts/ci-build.sh /tmp/aur-package

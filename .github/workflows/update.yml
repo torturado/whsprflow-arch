@@ -1,0 +1,138 @@
+name: Update Wispr Flow
+
+# Daily: pins the newest Wispr Flow release from Wispr's own feed, then builds
+# and tests the AUR package exactly as CI does. Only when every check passes
+# is the bump committed to main, tagged and published as a release whose
+# assets are the AUR package files. The release never contains Wispr's
+# client: it is downloaded from Wispr's CDN and verified at install time.
+# Pinning, build or test failures open (or update) an issue labelled
+# update-failure and push nothing. A successful run closes any open issue.
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: update-wispr-flow
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CACHE: /var/cache/whsprflow-arch
+    steps:
+      - name: Install git, Python and GitHub CLI
+        run: pacman -Syu --noconfirm --needed git github-cli python
+
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+
+      - name: Pin the newest Wispr Flow release
+        id: resolve
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          install -d "$CACHE"
+          python3 scripts/update-sources.py "$CACHE" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Install package and test dependencies
+        if: steps.resolve.outputs.changed == 'true'
+        run: |
+          python3 scripts/aur-package.py sync
+          mapfile -t package_dependencies < <(
+            bash -c 'source packaging/aur/PKGBUILD; printf "%s\n" "${depends[@]}" "${makedepends[@]}"'
+          )
+          pacman -S --noconfirm --needed dbus desktop-file-utils namcap shellcheck xorg-server-xvfb \
+            "${package_dependencies[@]}"
+          useradd --create-home builder
+          chown -R builder: "$GITHUB_WORKSPACE" "$CACHE"
+          runuser -u builder -- sh -c 'cd packaging/aur && makepkg --printsrcinfo > .SRCINFO'
+
+      - name: Build, check and start the package
+        if: steps.resolve.outputs.changed == 'true'
+        run: |
+          runuser -u builder -- shellcheck -x install.sh uninstall.sh bin/wispr-flow bin/wispr-flow-configure \
+            scripts/assemble-app.sh scripts/ci-build.sh tests/smoke.sh tests/runtime-smoke.sh \
+            runtime/helper-launcher
+          runuser -u builder -- tests/smoke.sh
+          runuser -u builder -- env SRCDEST="$CACHE" scripts/ci-build.sh /tmp/aur-package
+
+      - name: Commit, tag and publish the release
+        if: steps.resolve.outputs.changed == 'true'
+        run: |
+          version='${{ steps.resolve.outputs.version }}'
+          tag="v$version-$(sed -n 's/^pkgrel=//p' packaging/aur/PKGBUILD)"
+          source sources.env
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add sources.env packaging/aur/PKGBUILD packaging/aur/.SRCINFO
+          git commit -m "Update Wispr Flow to $version" \
+            -m "Pinned from Wispr's release feed and verified by the update workflow."
+          git push origin "HEAD:$GITHUB_REF_NAME"
+          tar -C /tmp -czf "/tmp/whsprflow-arch-aur-${tag#v}.tar.gz" \
+            --exclude=src --exclude=pkg --exclude='*.pkg.tar.*' --exclude='*.nupkg' \
+            --exclude='*.zip' --exclude='*.node' --transform 's|^aur-package|whsprflow-arch|' \
+            aur-package
+          cat > /tmp/release-notes.md <<EOF
+          Wispr Flow $version for Arch Linux and Hyprland, with Electron $ELECTRON_VERSION.
+
+          Built and tested automatically: the AUR package was built from these
+          files in a clean Arch container, its \`check()\` passed, and the result
+          started headless with every database migration applied.
+
+          This release does not contain Wispr's proprietary client. Installing
+          downloads it from Wispr's CDN and verifies it against:
+
+          | Source | SHA-256 |
+          |---|---|
+          | WisprFlow-$version-full.nupkg | \`$WISPR_NUPKG_SHA256\` |
+          | electron-v$ELECTRON_VERSION-linux-x64.zip | \`$ELECTRON_SHA256\` |
+          | node_sqlite3-x86_64.node | \`$SQLITE_SHA256\` |
+
+          Install from a clone with \`./install.sh\`, or build the attached AUR
+          package with \`makepkg -si\`.
+          EOF
+          gh release create "$tag" --target "$(git rev-parse HEAD)" \
+            --title "Wispr Flow $version" --notes-file /tmp/release-notes.md \
+            "/tmp/whsprflow-arch-aur-${tag#v}.tar.gz" \
+            /tmp/aur-package/PKGBUILD /tmp/aur-package/.SRCINFO
+
+      - name: Open or update the failure issue
+        if: failure()
+        run: |
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          body="The Wispr Flow update failed for version ${{ steps.resolve.outputs.version || 'unknown' }}. Build and package checks gate the update commit and release; inspect the run for the failing step.
+
+          Run: $run"
+          gh label create update-failure --color B60205 \
+            --description 'Automatic Wispr Flow update failed' --force
+          issue="$(gh issue list --label update-failure --state open --json number --jq '.[0].number // empty')"
+          if [[ -n $issue ]]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --label update-failure \
+              --title "Automatic update failing (Wispr Flow ${{ steps.resolve.outputs.version || 'unknown' }})" \
+              --body "$body"
+          fi
+
+      - name: Close the failure issue
+        if: success()
+        run: |
+          issues="$(gh issue list --label update-failure --state open --json number --jq '.[].number')"
+          while IFS= read -r issue; do
+            [[ -n $issue ]] || continue
+            gh issue close "$issue" --comment "The update workflow succeeded in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+          done <<< "$issues"
