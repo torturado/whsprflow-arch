@@ -1,7 +1,8 @@
 # Contrato IPC app ↔ helper nativo (Wispr Flow 1.6.1264)
 
-Las filas `UpdateFeatureFlags`, `StartAllIntervals`/`StopAllIntervals` y
-`ClipboardChanged` se revalidaron contra Wispr Flow 1.6.1297 el 29 de octubre de
+Las filas `UpdateFeatureFlags`, `StartAllIntervals`/`StopAllIntervals`,
+`ClipboardChanged`, `GetActiveAppInfo`, `GetAppInfo`, `DictationStart` y
+`AppInfoUpdate` se revalidaron contra Wispr Flow 1.6.1297 el 29 de octubre de
 2026. El resto del inventario mantiene la referencia indicada en cada sección.
 
 Inventario del contrato entre el proceso principal de Electron de Wispr Flow
@@ -330,6 +331,11 @@ la app usa el default o registra el fallo).
   `terminal-paste.patch`, que en `PasteText` usa Ctrl+Shift+V en terminales bajo
   Hyprland, y `uinput.rs`, que ya no restaura los modificadores físicos.
 
+En el esquema 1.6.1297, `AppInfo` requiere `appName`, `bundleId` y `url`;
+`ActiveAppInfo` requiere esos mismos campos y permite `windowTitle`; el payload de
+`AppInfoUpdate` requiere los tres primeros y permite `windowTitle`. La implementación
+Linux envía esos campos y conserva el `ACK` de `DictationStart`.
+
 | Tipo | Dónde lo envía la app (ancla) → funcionalidad | Respuesta esperada → default si falta / timeout | ¿Linux? | Win | A | B (= kukapu histórico salvo nota) |
 |---|---|---|---|---|---|---|
 | IsReady | `checkIfHelperServiceIsReady` en el arranque (1 s y luego 10 s); keepalive cada 2 s de silencio | `ACK` (+`HelperLaunchTiming`, `TapState` opcionales) → `{ready:false}`; sin respuestas durante 15 s, relanzamiento | sí | sí | impl: `handle()`, caso `IsReady` | impl :147 |
@@ -339,14 +345,14 @@ la app usa el default o registra el fallo).
 | StartAllIntervals / StopAllIntervals | `startHelperIntervalsRequest` / `stopHelperIntervalsRequest` (estado activo o suspendido del sistema) | `ACK` → `false`; 10 s | sí | sí | impl: la transición a activo crea un timer y toma el portapapeles actual como baseline; un inicio duplicado no crea otro timer. Stop limpia el timer y el baseline | stub (ACK) |
 | HelperAppShutdown | `sendHelperShutdownRequest` (salida) | `ACK` | sí | sí | impl: caso `HelperAppShutdown` | impl :279 |
 | CheckStaleKeys | servicio de teclado: limpieza de teclas «pegadas» (`CheckStaleKeys:{payload:{keycodes:e}}},500)`) | `StaleKeysResponse`; 500 ms; si falla, se conservan las teclas | sí | sí | impl: caso `CheckStaleKeys` (set `pressed`) | impl :260 (EVIOCGKEY/QueryKeymap) |
-| DictationStart | inicio de dictado (`sendHelperRequest)("DictationStart",{includeOffscreen`) | fire-and-forget. **En Windows dispara el sonido de inicio, el silencio de medios y el push `TextBoxInfo`** | sí | sí | impl: caso `DictationStart` emite `AppInfoUpdate`, `TextBoxInfo`, sonido si está habilitado y refresco de medios | stub (ACK) |
+| DictationStart | inicio de dictado (`sendHelperRequest)("DictationStart",{includeOffscreen`) | fire-and-forget. **En Windows dispara el sonido de inicio, el silencio de medios y el push `TextBoxInfo`** | sí | sí | impl: caso `DictationStart` emite `AppInfoUpdate` con app, bundle y URL accesible, `TextBoxInfo`, sonido si está habilitado y refresco de medios | stub (ACK) |
 | RecordingStarted | renderer confirma que el micro está activo (`sendHelperRequest)("RecordingStarted")`) | fire-and-forget | sí | sí | stub: caso `RecordingStarted` | stub |
 | DictationStop | fin (`Ue(I._W.Stopping)…sendHelperRequest)("DictationStop")`) y descarte (`currentTranscriptionTask.abort()),(0,G.sendHelperRequest)("DictationStop")`) | fire-and-forget. **En Windows: restaurar audio y sonido de fin (inferido)** | sí | sí | impl: caso `DictationStop` restaura medios y emite el sonido si está habilitado | stub |
 | PasteText | `pasteTextAndRelaunchHelperIfNeeded` (12 sitios: dictado, Polish, extensiones) | cualquier respuesta; con `propagateError`, un fallo solo se registra en el log. **La app espera además un evento `PasteOutcome`** (§3) | sí | sí | impl: caso `PasteText`; `paste()` emite `PasteOutcome` | impl :161, **sin `PasteOutcome`**. kukapu histórico: Ctrl+Shift+V en terminales Hyprland |
 | CancelPaste | cancelar el pegado con renderizado diferido del portapapeles (`[CancelPaste] Sending CancelPaste`) | fire-and-forget | sí | sí | stub: caso `CancelPaste` (A no usa renderizado diferido) | stub |
 | SimulateKeyPress | 13 sitios: Enter tras pegar («press enter», stacked messages, anillo BLE, EnterRebind), ↑/← para mover el cursor tras pegar, Backspace (Polish en Slack), Ctrl+Z, Ctrl+A y Ctrl+Shift+Home (Polish), y reenvío desde el renderer | fire-and-forget | sí | sí | impl: caso `SimulateKeyPress` (`simulateKey()`, wtype/X11) | impl :172 (uinput/XTEST) |
-| GetActiveAppInfo | 12 sitios: lista de bloqueo al iniciar y al pegar (`Deny-list start gate`, `Deny-list paste gate`), snooze de la burbuja, reuniones | `ActiveAppInfo` → `{appName:"unknown",bundleId:"",url:""}`; **300 ms** | sí | sí | impl: caso `GetActiveAppInfo` (`activeApp()` Hyprland/X11; `url:""`) | impl :189 (X11 `_NET_*`, KWin, extensión GNOME o AT-SPI; `url:""`) |
-| GetAppInfo | extensiones `getAppInfo`, post-onboarding (`(0,G.getAppInfo)().then(e=>{const t=e.bundleId`) | `AppInfo` → todo `"unknown"` | sí | sí | impl: caso `GetAppInfo` | impl :193 |
+| GetActiveAppInfo | 12 sitios: lista de bloqueo al iniciar y al pegar (`Deny-list start gate`, `Deny-list paste gate`), snooze de la burbuja, reuniones | `ActiveAppInfo` → `{appName:"unknown",bundleId:"",url:""}`; `windowTitle` opcional; **300 ms** | sí | sí | impl: caso `GetActiveAppInfo`; `url` viene de AT-SPI si `useAxContext` está activo y la pestaña es accesible | impl :189 (X11 `_NET_*`, KWin, extensión GNOME o AT-SPI; `url:""`) |
+| GetAppInfo | extensiones `getAppInfo`, post-onboarding (`(0,G.getAppInfo)().then(e=>{const t=e.bundleId`) | `AppInfo` → `appName`, `bundleId` y `url` | sí | sí | impl: caso `GetAppInfo`; `url` viene de AT-SPI si `useAxContext` está activo y la pestaña es accesible | impl :193 |
 | GetTextBoxInfo | extensiones `pasteText` (**si `couldNotGetTextBoxInfo\|\|!isEditable`, no se pega y se muestra la notificación de «void dictation»**), extensiones `getTextBoxInfo`, Polish (texto corto, editable) | `TextBoxInfo` → `{accessibilityIsFunctioning,couldNotGetTextBoxInfo,isEditable,contents,beforeText,afterText,selectedText}` | sí | sí | impl: AT-SPI, condicionado por `prefs.user.useAxContext` | stub (ACK → default) |
 | GetSelectedTextViaCopy | Polish/comandos sobre la selección (`getSelectedTextViaCopy)(l.Zd.Slack)`) y búsqueda por voz con la selección (`No selected text, trying to get it via copy`) | `SelectedTextViaCopy` → `{afterText,beforeText,contents,selectedText}`; request `copyMode` opcional (`"slack"`) | sí | sí | impl: selección AT-SPI de la app enfocada; sin copy-probe | impl :217 (AT-SPI `atspi_sel.rs`, sin copy-probe) |
 | SetFocusChangeDetectorState | sólo cuando una extensión se suscribe a cambios de campo (`subscribeTextBoxChange`) | fire-and-forget | sí (sólo con extensiones) | sí | ausente | impl :244 (activa la emisión de `AppInfoUpdate`) |
@@ -440,7 +446,7 @@ Windows tiene un `Send<Tipo>Request` explícito (**sí**), sólo el tipo en su m
 |---|---|---|---|---|---|---|
 | 1 | TextBoxInfo | Fija `textboxContents` del dictado en curso: before, after, selected, contents y editable. **Se envía al ASR como `before_text`/`after_text`/`selected_text`**; también decide los espacios en los bordes, la firma de email y la corrección de la afinidad del caret, y se retransmite a las extensiones | sí | impl: push tras `AppInfoUpdate` en `DictationStart`, con contexto AT-SPI del campo enfocado y editable | ausente | ausente |
 | 2 | KeypressEvent | Alimenta el servicio de teclado: PTT, manos libres, todos los atajos y el grabador de atajos | sí | impl: `emitKeys()` para atajos registrados y listener `before-input-event` de `install()` durante grabación/tecla pulsada | impl `capture/mod.rs:82–95` (todas las teclas por evdev/XInput2) | = B |
-| 3 | AppInfoUpdate | App, bundle y URL en primer plano. **Es la única fuente de `appName`/`appBundleID` del dictado** (`M.appName=""` en el reset); determina `appType` (estilo por tipo de app, formato Email/Slack, contexto IDE) y lo propaga al hub, al status y a gRPC `updateAppInfo` | sí | impl: `handle()`, caso `DictationStart` (sin URL) | impl condicionado: `atspi_app.rs:115`, `kwin.rs:96`, `gnome.rs:103`, **sólo tras `SetFocusChangeDetectorState{active:true}`** (estado inicial `false`: `atspi_app.rs:170`, `kwin.rs:238`, `gnome.rs:173`) | = B |
+| 3 | AppInfoUpdate | App, bundle y URL en primer plano. **Es la única fuente de `appName`/`appBundleID` del dictado** (`M.appName=""` en el reset); determina `appType` (estilo por tipo de app, formato Email/Slack, contexto IDE) y lo propaga al hub, al status y a gRPC `updateAppInfo` | sí | impl: `handle()`, caso `DictationStart`, con URL AT-SPI cuando `useAxContext` está activo | impl condicionado: `atspi_app.rs:115`, `kwin.rs:96`, `gnome.rs:103`, **sólo tras `SetFocusChangeDetectorState{active:true}`** (estado inicial `false`: `atspi_app.rs:170`, `kwin.rs:238`, `gnome.rs:173`) | = B |
 | 4 | PlayDictationStartSound | El hub reproduce el sonido de inicio si `enableSounds` | sí | impl: `playSound()` desde el caso `DictationStart`, cuerpo `true` sólo si `prefs.user.enableSounds !== false` | ausente | emulado en el main de kukapu en 1.6.957 (`linux-runtime-fixes.sh:156–175`); **no aplica a 1.6.1264** |
 | 5 | PlayDictationStopSound | Ídem, sonido de fin | sí | impl: `playSound()` desde el caso `DictationStop`, cuerpo `true` sólo si `prefs.user.enableSounds !== false` | ausente | ídem (`linux-runtime-fixes.sh:192–212`) |
 | 6 | UpdateEditedText | Ediciones del usuario tras pegar: métricas y **aprendizaje automático de palabras del diccionario** (`shouldAutoLearnWords`) | sí | ausente | ausente | ausente |
@@ -570,20 +576,47 @@ tampoco las implementa (inferido, §1.5).
      de `PasteText` y usar `type:"SOME_ERROR_TYPES"` en `proto::error`.
    - *Esfuerzo*: S. *Riesgo*: bajo.
 
-4. **Identidad de la app durante el dictado (B) y URL del navegador (A y B).**
-   - *Qué se pierde*: con B, `appName` y `appBundleID` quedan vacíos en cada dictado
+4. **Identidad de la app durante el dictado en B; URL del navegador (resuelta en A).**
+   - *Qué se pierde en B*: `appName` y `appBundleID` quedan vacíos en cada dictado
      (`AppInfoUpdate` sólo se emite tras `SetFocusChangeDetectorState`, que la app
      sólo envía si hay extensiones suscritas). Se pierden el estilo por tipo de app,
      el formato Email/Slack, el contexto IDE/Slack y la detección de la app de Flow en
-     el onboarding. Sin URL, Gmail en un navegador no cuenta como «Email», y FlowFetch
-     y las listas de bloqueo por URL no funcionan.
-   - *Mecanismo*: B emite `AppInfoUpdate` al recibir `DictationStart` (como A) o en
-     cada cambio de foco por defecto (Windows lo controla con los flags
-     `focus-change-detector-*` de `UpdateFeatureFlags`). Para la URL: el atributo de
-     documento por AT-SPI (`DocURL` en Firefox; atributo `URL` del documento web en
-     Chromium), o como fallback heurístico, el título de la ventana.
-   - *Esfuerzo*: S (app); M (URL). *Riesgo*: bajo (app); medio (URL, por la
-     variabilidad entre navegadores).
+     el onboarding.
+   - *Mecanismo de URL en A*: `runtime/atspi-text.c` busca el documento superior
+     dentro de la ventana AT-SPI activa y lee `DocURL`, `URI` o `URL`. Requiere una
+     lista de pestañas AT-SPI fuera del documento y no toma la URL de iframes. La
+     identidad se resuelve antes de validar el esquema: acepta un documento bajo
+     la pestaña seleccionada o, si hay una sola seleccionada, un documento único
+     cuyo URI coincide o cuyo título coincide con el de la pestaña. Se permite que
+     el nombre de pestaña añada un sufijo separado por espacio, como hace Chromium.
+     El foco de un descendiente sólo cuenta si el documento raíz también está visible;
+     si ninguna regla produce un candidato único, queda `""`. No se repite la
+     búsqueda después de validar la URL: si el documento seleccionado carece de URL
+     o usa un esquema distinto, no se escoge otro documento. Solo permite HTTP(S), sin
+     credenciales en la autoridad. En X11 comprueba la misma ventana y PID antes
+     y después; Hyprland comprueba `address` y PID antes y después mediante
+     `hyprctl`.
+   - *Privacidad y límites*: `GetAppInfo`, `GetActiveAppInfo` y `AppInfoUpdate` sólo
+     reciben la URL si `prefs.user.useAxContext` está activo. El recorrido del árbol
+     se limita a 256 objetos, 40 niveles y 100 ms; las llamadas AT-SPI tienen timeout
+     de 75 ms y el proceso se mata a los 150 ms. No se usa el portapapeles ni se
+     sintetizan atajos en la barra de direcciones.
+   - *Verificación*: el cliente oficial 1.6.1297 bajo Xvfb/X11 aceptó `AppInfo`,
+     `ActiveAppInfo` y el `ACK` de `DictationStart`; `AppInfoUpdate` guardó la URL
+     en `persistentAppContext.lastAppURL` y no generó errores de parseo. El
+     escenario Chromium verificó cambio de pestaña y ventana, iframe enfocado,
+     barra de direcciones, texto/selección y rechazo de `data:`. Zen verificó
+     `HTTP → data: → HTTP`; con la pestaña `data:` seleccionada, el árbol retuvo un
+     campo enfocado en el documento HTTP oculto (`showing=0`) y la URL fue `""`.
+     El runtime base respondió `""` para las URL de navegador. `useAxContext=false`
+     también produjo URL vacía.
+   - *Wayland*: PID y dirección de ventana están comprobados en el código, pero
+     no se obtuvo una prueba E2E. Hyprland 0.56.2/Aquamarine 0.15.1, arrancado con
+     config y runtime XDG privados, no pudo crear su backend headless: el registro
+     dice `Cannot open backend: no allocator available`. No se usó la sesión
+     gráfica activa.
+   - *Esfuerzo y riesgo*: medio; depende de que el navegador exponga el árbol AT-SPI
+     y puede devolver URL vacía si la búsqueda vence su límite.
 
 5. **Texto seleccionado** (`GetSelectedTextViaCopy`; resuelto en A).
    - *Contrato*: el bundle usa la petición para Polish y comandos sobre la selección;

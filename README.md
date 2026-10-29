@@ -72,7 +72,7 @@ del protocolo de teclado virtual y puede no funcionar en GNOME o KDE.
 | Contexto del campo y posicion del cursor | 🟡 Parcial | AT-SPI probado en aplicaciones aisladas; depende de que la app exponga accesibilidad y de `useAxContext`. |
 | Lectura del texto seleccionado | 🟡 Parcial | AT-SPI, sin modificar el portapapeles. Se rechazan selecciones de mas de 10 000 caracteres; falta cobertura por aplicacion. |
 | Polish y comandos sobre una seleccion | 🟡 Parcial | Lectura de seleccion y respuesta de pegado implementadas. Falta validar seleccion → transformacion → sustitucion con una cuenta. |
-| URL y contexto de la pestaña del navegador | ⬜ Pendiente | No se obtiene la URL; limita el contexto y las reglas por sitio web. |
+| URL y contexto de la pestaña del navegador | ✅ Implementada | AT-SPI obtiene la URL HTTP(S) del documento superior asociado a la pestaña seleccionada; Chromium en Xvfb valida pestañas, dos ventanas, foco en iframe/barra de direcciones y texto/selección; Zen valida iframe y el caso seguro → `data:` → seguro. El cliente 1.6.1297 acepta los tres mensajes. Requiere `useAxContext` y árbol accesible. |
 | Contexto especializado de IDE | ⬜ Pendiente | No se emiten los eventos nativos de contexto de codigo. |
 | Aprender palabras a partir de correcciones | ⬜ Pendiente | No se observan las ediciones posteriores al pegado ni se emite `UpdateEditedText`. |
 | FlowFetch: detectar URL copiadas | ✅ Implementada | Sondeo de `clipboard.readText()` cada 250 ms solo con `flow-fetch.enabled === true` e intervalos activos; no reproduce el contenido preexistente al habilitar o reanudar, conserva el texto URL original y suprime el pegado propio. Xvfb valida el ciclo de vida y el pegado propio; Sway privado valida una copia externa sin foco, el frame fd 3 y el ACK del handler original de 1.6.1297. El runtime base 78525f1 falla al no emitir el evento. No se cambia el flag del servidor: el perfil anonimo no permitio verificar una fila `Links` ni la sincronizacion cloud. |
@@ -282,6 +282,21 @@ namespaces del kernel.
   comunicacion no se silencian y el audio se restaura al terminar el dictado.
 - AT-SPI aporta el contexto y la seleccion del campo enfocado cuando la app lo
   expone; Chromium y Electron pueden requerir accesibilidad activada por proceso.
+- La URL del navegador tambien requiere `useAxContext` y que el navegador exponga
+  AT-SPI. El helper vincula el documento con la pestaña seleccionada y exige que
+  el documento este visible; el foco retenido por un documento oculto no puede
+  seleccionarlo. Chromium se comprobo en Xvfb con cambio de pestañas y ventanas,
+  foco en un iframe y en la barra de direcciones, y lectura de texto/seleccion.
+  Zen se comprobo con foco en iframe y con una pestaña `data:` activa mientras
+  la pestaña HTTP oculta conservaba un campo enfocado: la URL fue vacia, y al
+  volver a la pestaña segura reaparecio la URL HTTP. Solo se devuelven URL
+  HTTP(S); ante un arbol inaccesible, una app sin pestañas de navegador o un
+  esquema distinto, el contexto queda vacio.
+- La ruta Hyprland comprueba PID y direccion de ventana antes y despues de leer
+  AT-SPI. No se pudo verificar en una sesion Wayland aislada: Hyprland 0.56.2 con
+  Aquamarine 0.15.1 fallo al crear el backend headless porque no habia un
+  asignador DRM disponible (`Cannot open backend: no allocator available`). No
+  se uso la sesion grafica activa.
 - El flujo manual de Notetaker puede capturar el microfono y el audio de salida
   del sistema mediante el monitor de PipeWire-Pulse/PulseAudio. Requiere que la
   sesion tenga una salida predeterminada con su fuente `.monitor`, y los paquetes

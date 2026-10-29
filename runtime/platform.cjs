@@ -382,6 +382,74 @@ function install(integration) {
     }
   }
 
+  async function focusedWaylandWindow() {
+    try {
+      const { stdout } = await execute("hyprctl", ["-j", "activewindow"], {
+        timeout: 50,
+      });
+      const window = JSON.parse(stdout);
+      if (
+        !Number.isSafeInteger(window.pid) ||
+        window.pid <= 0 ||
+        typeof window.address !== "string" ||
+        !window.address
+      )
+        return null;
+      return { address: window.address, processId: window.pid };
+    } catch {
+      return null;
+    }
+  }
+
+  async function readAtspiUrl(info) {
+    if (!integration.getState().prefs?.user?.useAxContext) return "";
+
+    const isHyprland = Boolean(process.env.HYPRLAND_INSTANCE_SIGNATURE);
+    let args = ["url"];
+    if (isHyprland) {
+      if (
+        !Number.isSafeInteger(info.processId) ||
+        info.processId <= 0 ||
+        typeof info.address !== "string" ||
+        !info.address
+      )
+        return "";
+      const focused = await focusedWaylandWindow();
+      if (
+        focused?.processId !== info.processId ||
+        focused.address !== info.address
+      )
+        return "";
+      args = ["url", String(info.processId), ""];
+    } else {
+      if (typeof info.windowId !== "string" || !/^\d+$/.test(info.windowId))
+        return "";
+      args = ["url", "", info.windowId];
+    }
+
+    try {
+      const { stdout } = await execute(atspiText, args, {
+        encoding: "utf8",
+        maxBuffer: 256 * 1024,
+        timeout: 150,
+        killSignal: "SIGKILL",
+      });
+      const value = JSON.parse(stdout);
+      if (typeof value.url !== "string") return "";
+      if (isHyprland) {
+        const focused = await focusedWaylandWindow();
+        if (
+          focused?.processId !== info.processId ||
+          focused.address !== info.address
+        )
+          return "";
+      }
+      return value.url;
+    } catch {
+      return "";
+    }
+  }
+
   async function readAtspiText(mode, expectedProcessId) {
     if (!integration.getState().prefs?.user?.useAxContext) return null;
 
@@ -836,14 +904,15 @@ function install(integration) {
       case "GetActiveAppInfo":
       case "GetAppInfo": {
         const info = await activeApp();
+        const url = await readAtspiUrl(info);
         return response(
           type === "GetAppInfo" ? "AppInfo" : "ActiveAppInfo",
           type === "GetAppInfo"
-            ? { appName: info.appName, bundleId: info.bundleId, url: "" }
+            ? { appName: info.appName, bundleId: info.bundleId, url }
             : {
                 appName: info.appName,
                 bundleId: info.bundleId,
-                url: "",
+                url,
                 windowTitle: info.windowTitle,
               },
         );
@@ -887,10 +956,11 @@ function install(integration) {
         startMediaForDictation();
         playSound("PlayDictationStartSound");
         const info = await activeApp();
+        const url = await readAtspiUrl(info);
         event("AppInfoUpdate", {
           appName: info.appName,
           bundleId: info.bundleId,
-          url: "",
+          url,
           windowTitle: info.windowTitle,
         });
         event("TextBoxInfo", await getTextBoxInfo(info.processId));
