@@ -458,7 +458,7 @@ Windows tiene un `Send<Tipo>Request` explícito (**sí**), sólo el tipo en su m
 | 12 | AudioCodecChanged | Notificación «SuggestWiredMic» (auricular BT en HFP) | sí | ausente | ausente | ausente |
 | 13 | AppContextUpdate | `nearestTexts`, `conversationId` y `elementDescription`: contexto AX para el ASR | sí | ausente | ausente | ausente |
 | 14 | AppContextHTML | HTML AX del contexto | no | ausente | ausente | ausente |
-| 15 | CursorContextUpdate | Nombres de archivo y textarea de Cursor/VS Code → vocabulario de código | sí | ausente | ausente | ausente |
+| 15 | CursorContextUpdate | Nombres de archivo y textarea de Cursor/VS Code → vocabulario de código | sí | impl: AT-SPI solo para la pestaña seleccionada y el editor enfocado; el handler oficial cachea los nombres y analiza el código | ausente | ausente |
 | 16 | GetDictatedTextPosition | El helper pregunta y la app calcula before/after del texto dictado | sí | ausente | ausente | ausente |
 | 17 | PasteOutcome | **Al tener éxito ejecuta `K.X3`**, que mueve el cursor y pulsa Enter tras pegar (comando «press enter»). Al fallar, muestra la notificación de pegado fallido. Además: el resultado de Polish (sin `PasteOutcome`, Polish acaba en «Textbox is not editable»), la finalización del onboarding y las métricas | sí | impl: `paste()` emite el resultado de éxito o error | **ausente** | ausente |
 | 18 | ConsentChatMessageOutcome | Resultado del aviso de consentimiento en reuniones | sí | ausente | ausente | ausente |
@@ -547,7 +547,7 @@ tampoco las implementa (inferido, §1.5).
      enfocado y editable y lee caret, texto y selección. `beforeText`, `afterText` y
      `contents` se limitan a 500 caracteres; se rechazan selecciones mayores de 10 000,
      sin devolver texto parcial. La lectura falla
-     cerrada para roles o atributos de contraseña. En Wayland se comprueba el PID antes y
+     cerrada para roles o atributos de contraseña, protección o privacidad. En Wayland se comprueba el PID antes y
      después de la lectura; nunca se lee una selección global que pudiera pertenecer a
      otra ventana.
    - *Privacidad y latencia*: el bundle define `useAxContext: true` por defecto en
@@ -564,6 +564,37 @@ tampoco las implementa (inferido, §1.5).
      de lanzamiento explícita puede habilitarlo por proceso. Firefox y `foot` no se
      pudieron verificar como editores compatibles en este entorno; `foot` no expuso
      texto AT-SPI. Firefox no estaba instalado.
+
+2a. **Contexto de código de Cursor y VS Code** (`CursorContextUpdate`, resuelto en A).
+   - *Contrato*: el payload oficial contiene `fileNames`, `textAreaContents` y
+     `screenReaderMode` opcional. Su handler agrega los nombres a
+     `appContext.vsCodeFileNames`, el código a `appContext.nearestTexts`, registra
+     el modo de lector de pantalla y extrae nombres de funciones, clases y
+     variables para `appContext.vsCodeVariableNames`. El contexto de código se
+     consume al preparar la solicitud de dictado.
+   - *Mecanismo*: `runtime/atspi-text.c` solo acepta las clases de aplicación de
+     VS Code/Cursor admitidas, recorre el árbol AT-SPI de la ventana activa hasta
+     500 objetos y 40 niveles, y relaciona un único campo editable enfocado con
+     la única pestaña seleccionada que tenga el mismo nombre de archivo. Lee
+     hasta 6000 caracteres alrededor del cursor. No extrae texto de pestañas,
+     barras laterales ni otros controles. El payload se emite solo si ambas
+     colecciones contienen exactamente un elemento.
+   - *Privacidad y límites*: requiere `prefs.user.useAxContext`. Campos con rol o
+     atributos password, protected o private, más de 64 atributos o un valor de
+     atributo mayor de 4 KiB, foco ambiguo, pestaña ambigua, árbol incompleto,
+     cambio de ventana o timeout producen contexto vacío. Los nombres de archivo
+     se limitan a 512 caracteres; el proceso nativo vence a los 250 ms y las
+     llamadas AT-SPI tienen timeout de 75 ms. No se persiste ni activa accesibilidad
+     global. VS Code puede requerir
+     `editor.accessibilitySupport: on` o modo lector de pantalla.
+   - *Verificación*: VS Code 1.144 real bajo Xvfb expuso el archivo seleccionado
+     y el texto del editor. La ejecución integrada verificó el frame fd 3,
+     `ACK` del handler oficial 1.6.1297, `appContext` y símbolos extraídos; el
+     runtime base no emitió el evento. También se comprobó el cambio de ventana
+     y archivo activo, el foco de Quick Access dentro de VS Code sin contexto,
+     un campo password enfocado que se rechazó, `useAxContext=false` y foco en
+     Chromium sin emisión del evento. No se probaron Cursor, VSCodium ni Wayland
+     de extremo a extremo.
 
 3. **`PasteOutcome` y el error mal formado en B.** Afecta a B y kukapu; A está
    cubierto.

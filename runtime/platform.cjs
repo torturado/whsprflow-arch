@@ -76,6 +76,17 @@ const terminalClasses = new Set([
   "xterm",
 ]);
 
+const ideApplicationClasses = new Set([
+  "code",
+  "code - insiders",
+  "code - oss",
+  "codium",
+  "com.microsoft.vscode",
+  "com.todesktop.230313mzl4w4u92",
+  "cursor",
+  "vscodium",
+]);
+
 function isTerminal(windowClass) {
   const name = windowClass.toLowerCase();
   return terminalClasses.has(name) || name.includes("terminal");
@@ -447,6 +458,72 @@ function install(integration) {
       return value.url;
     } catch {
       return "";
+    }
+  }
+
+  async function readAtspiIdeContext(info) {
+    if (!integration.getState().prefs?.user?.useAxContext) return null;
+
+    const isHyprland = Boolean(process.env.HYPRLAND_INSTANCE_SIGNATURE);
+    let args = ["ide"];
+    if (isHyprland) {
+      if (
+        !Number.isSafeInteger(info.processId) ||
+        info.processId <= 0 ||
+        typeof info.address !== "string" ||
+        !info.address
+      )
+        return null;
+      const focused = await focusedWaylandWindow();
+      if (
+        focused?.processId !== info.processId ||
+        focused.address !== info.address
+      )
+        return null;
+      args.push(String(info.processId));
+    } else {
+      if (typeof info.windowId !== "string" || !/^\d+$/.test(info.windowId))
+        return null;
+      args.push("", info.windowId);
+    }
+
+    try {
+      const { stdout } = await execute(atspiText, args, {
+        encoding: "utf8",
+        maxBuffer: 256 * 1024,
+        timeout: 250,
+        killSignal: "SIGKILL",
+      });
+      const value = JSON.parse(stdout);
+      if (
+        !Array.isArray(value.fileNames) ||
+        !Array.isArray(value.textAreaContents) ||
+        value.fileNames.length !== 1 ||
+        value.textAreaContents.length !== 1 ||
+        typeof value.fileNames[0] !== "string" ||
+        Array.from(value.fileNames[0]).length > 512 ||
+        typeof value.textAreaContents[0] !== "string" ||
+        Array.from(value.textAreaContents[0]).length > 6000 ||
+        (value.screenReaderMode !== undefined &&
+          typeof value.screenReaderMode !== "boolean")
+      )
+        return null;
+
+      if (isHyprland) {
+        const focused = await focusedWaylandWindow();
+        if (
+          focused?.processId !== info.processId ||
+          focused.address !== info.address
+        )
+          return null;
+      }
+      return {
+        fileNames: value.fileNames,
+        textAreaContents: value.textAreaContents,
+        ...(value.screenReaderMode === true ? { screenReaderMode: true } : {}),
+      };
+    } catch {
+      return null;
     }
   }
 
@@ -964,6 +1041,13 @@ function install(integration) {
           windowTitle: info.windowTitle,
         });
         event("TextBoxInfo", await getTextBoxInfo(info.processId));
+        if (
+          typeof info.bundleId === "string" &&
+          ideApplicationClasses.has(info.bundleId.toLowerCase())
+        ) {
+          const ideContext = await readAtspiIdeContext(info);
+          if (ideContext) event("CursorContextUpdate", ideContext);
+        }
         return { ACK: true };
       }
       case "PasteText":
