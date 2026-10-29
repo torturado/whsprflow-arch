@@ -53,7 +53,7 @@ static gboolean bind_hyprland(void) {
     hyprland_owner = g_strdup_printf("wispr_flow_shortcuts_%ld", (long)getpid());
     GString *code = g_string_new(NULL);
     g_string_append_printf(code, "_G.%s={};", hyprland_owner);
-    for (int i = 2; i < argument_count; i += 3) {
+    for (int i = 2; i < argument_count; i += 4) {
         char **parts = g_strsplit(arguments[i + 1], "+", -1);
         for (int j = 0; parts[j]; j++) {
             if (!strcmp(parts[j], "LOGO")) { g_free(parts[j]); parts[j] = g_strdup("SUPER"); }
@@ -63,14 +63,15 @@ static gboolean bind_hyprland(void) {
         char *safe_chord = g_strescape(chord, NULL);
         char *id = g_strdup_printf("%s:%s", arguments[1], arguments[i]);
         char *safe_id = g_strescape(id, NULL);
+        gboolean passthrough = strcmp(arguments[i + 3], "passthrough") == 0;
         /* Pair press/release explicitly, as Omarchy's bind_hold does. A plain
            Lua release bind misses key-up after a modifier is released first. */
         g_string_append_printf(code,
             "do local held=false;local action=hl.dsp.global(\"%s\");"
-            "hl.bind(\"%s\",function() held=true;hl.dispatch(action) end,{description=\"Wispr Flow\"});"
+            "hl.bind(\"%s\",function() held=true;hl.dispatch(action) end,{description=\"Wispr Flow\"%s});"
             "hl.bind(\"%s\",function() if held then held=false;hl.dispatch(action) end end,"
             "{release=true,transparent=true,ignore_mods=true,non_consuming=true,description=\"Wispr Flow\"});end;",
-            safe_id, safe_chord, safe_chord);
+            safe_id, safe_chord, passthrough ? ",non_consuming=true" : "", safe_chord);
         g_string_append_printf(code, "table.insert(_G.%s,\"%s\");", hyprland_owner, safe_chord);
         g_free(safe_id); g_free(id); g_free(safe_chord); g_free(chord); g_strfreev(parts);
     }
@@ -101,7 +102,7 @@ static void bind_shortcuts(void) {
     GVariantBuilder shortcuts;
     GVariantBuilder options;
     g_variant_builder_init(&shortcuts, G_VARIANT_TYPE("a(sa{sv})"));
-    for (int i = 2; i < argument_count; i += 3) {
+    for (int i = 2; i < argument_count; i += 4) {
         GVariantBuilder properties;
         g_variant_builder_init(&properties, G_VARIANT_TYPE_VARDICT);
         g_variant_builder_add(&properties, "{sv}", "description", g_variant_new_string(arguments[i + 2]));
@@ -182,8 +183,8 @@ static void shortcut(GDBusConnection *bus, const char *sender, const char *path,
 }
 
 int main(int argc, char **argv) {
-    if (argc < 5 || (argc - 2) % 3) {
-        fprintf(stderr, "Usage: linux-wayland-shortcuts APP_ID ID TRIGGER DESCRIPTION...\n");
+    if (argc < 6 || (argc - 2) % 4) {
+        fprintf(stderr, "Usage: linux-wayland-shortcuts APP_ID ID TRIGGER DESCRIPTION PASSTHROUGH...\n");
         return 2;
     }
     prctl(PR_SET_PDEATHSIG, SIGTERM);

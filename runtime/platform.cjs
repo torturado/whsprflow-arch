@@ -39,6 +39,12 @@ const keyNames = new Map([
   [164, "Alt"],
   [165, "Alt"],
 ]);
+const contextualOnlyActions = new Set([
+  "dismiss",
+  "paste_event",
+  "copy_event",
+  "undo",
+]);
 
 function accelerator(shortcut) {
   const names = shortcut.split("+").map((part) => {
@@ -128,6 +134,7 @@ function install(integration) {
   const waylandClipboard = "wl-copy";
   const waylandShortcuts = join(resources, "bin/linux-wayland-shortcuts");
   let helper = null;
+  let helperClosing = false;
   let portal = null;
   let flowFetchEnabled = false;
   let helperIntervalsRunning = false;
@@ -145,6 +152,16 @@ function install(integration) {
   let keyIndex = 0;
   const registered = new Set();
   const pressed = new Set();
+  const contextualDown = new Map();
+  const replayingPortalShortcuts = new Set();
+  const x11WatcherBindings = new Map();
+  const x11SuppressionWaiters = new Map();
+  let x11Watcher = null;
+  let contextualStatePoll = null;
+  let contextualStatePollUntil = 0;
+  let dictationShortcutWindow = false;
+  let contextualStateSignature = "";
+  let contextualUndoWasAvailable = false;
   const metadataKeys = new Set(["uuid", "sentryTrace", "sentryBaggage"]);
   const send = (message) => {
     if (helper?.connected) helper.send(message);
@@ -317,12 +334,17 @@ function install(integration) {
   };
   app.once("before-quit", () => {
     shuttingDown = true;
+    dictationShortcutWindow = false;
+    stopContextualStateMonitor();
+    releasePressedKeys();
     stopClipboardMonitor();
     shutdownMediaService();
+    void stopX11Watcher();
   });
 
   function emitKeys(codes, release) {
     for (const code of release ? [...codes].reverse() : codes) {
+      if (pressed.has(code) === !release) continue;
       if (release) pressed.delete(code);
       else pressed.add(code);
       event("KeypressEvent", {
@@ -600,6 +622,401 @@ function install(integration) {
   // them the app would keep recording and report the keys as still held.
   function releasePressedKeys() {
     if (pressed.size) emitKeys([...pressed], true);
+    contextualDown.clear();
+  }
+
+  function configuredCodes(shortcut) {
+    const codes = shortcut.split("+").map(Number);
+    if (codes.length === 0 || codes.some((code) => !Number.isSafeInteger(code)))
+      return null;
+    return codes;
+  }
+
+  function contextualState() {
+    const state = integration.getDictationState();
+    const appState = integration.getState();
+    const dismiss =
+      !helperClosing &&
+      ((dictationShortcutWindow &&
+        ["initializing", "listening"].includes(state.status)) ||
+        integration.isPolishRunning() ||
+        Boolean(appState.isContextMenuOpen));
+    const deadline = integration.getPolishUndoDeadline();
+    const undo =
+      !helperClosing &&
+      helper?.connected === true &&
+      typeof deadline === "number" &&
+      Number.isFinite(deadline) &&
+      deadline > Date.now();
+    return { dismiss, undo, undoDeadline: undo ? deadline : null };
+  }
+
+  function contextualShortcuts(state) {
+    if (helper?.connected !== true || helperClosing || shuttingDown) return [];
+
+    const preferences = integration.getState().prefs;
+    const userShortcuts = preferences?.user.shortcuts ?? {};
+    const effective = preferences?.cache.splitKeybinds ?? [];
+    const regularBindings = new Set(
+      effective
+        .filter(
+          ({ value }) =>
+            !["dismiss", "paste_event", "copy_event", "undo"].includes(value),
+        )
+        .map(({ shortcut }) => accelerator(shortcut.join("+")))
+        .filter((binding) => binding !== null),
+    );
+    const result = [];
+    const used = new Set();
+
+    function add(action, shortcut, index = 0) {
+      const codes = Array.isArray(shortcut)
+        ? shortcut
+        : configuredCodes(shortcut);
+      const binding = codes && accelerator(codes.join("+"));
+      if (
+        !codes ||
+        codes.some((code) => !Number.isSafeInteger(code)) ||
+        !binding
+      )
+        return;
+      if (regularBindings.has(binding) || used.has(binding)) {
+        integration.notifyError(
+          `El atajo ${binding} ya está en uso. Cámbialo en Ajustes.`,
+        );
+        return;
+      }
+      used.add(binding);
+      result.push({
+        id: `context-${action}-${index}`,
+        action,
+        codes,
+        binding,
+      });
+    }
+
+    if (state.dismiss) {
+      const configuredDismiss = Object.entries(userShortcuts).find(
+        ([, action]) => action === "dismiss",
+      )?.[0];
+      add("dismiss", configuredDismiss ?? "27");
+    }
+    if (state.undo) {
+      effective
+        .filter(({ value }) => value === "undo")
+        .forEach(({ shortcut }, index) => add("undo", shortcut, index));
+    }
+    return result;
+  }
+
+  function contextStateSignature(state) {
+    return JSON.stringify({ dismiss: state.dismiss, undo: state.undo });
+  }
+
+  function emitContextualKeys(id, codes, release) {
+    if (release) {
+      contextualDown.delete(id);
+      const stillDown = new Set([...contextualDown.values()].flat());
+      emitKeys(
+        codes.filter((code) => !stillDown.has(code)),
+        true,
+      );
+      return;
+    }
+    contextualDown.set(id, codes);
+    emitKeys(codes, false);
+  }
+
+  function releaseContextualKeys() {
+    for (const [id, codes] of [...contextualDown])
+      emitContextualKeys(id, codes, true);
+  }
+
+  function contextualActionActive(action) {
+    const state = contextualState();
+    return action === "dismiss" ? state.dismiss : action === "undo" && state.undo;
+  }
+
+  function forwardContextualShortcut(id, shortcut, release) {
+    if (release) {
+      const codes = contextualDown.get(id);
+      if (codes) emitContextualKeys(id, codes, true);
+      monitorContextualState();
+      return;
+    }
+    if (contextualDown.has(id) || !contextualActionActive(shortcut.action)) return;
+    emitContextualKeys(id, shortcut.codes, false);
+    monitorContextualState();
+
+    if (process.env.WAYLAND_DISPLAY && !process.env.HYPRLAND_INSTANCE_SIGNATURE) {
+      replayingPortalShortcuts.add(id);
+      serializeInput(() => simulateShortcut(shortcut.codes))
+        .catch((error) => integration.notifyError(error.message))
+        .finally(() => {
+          replayingPortalShortcuts.delete(id);
+          monitorContextualState();
+        });
+    }
+  }
+
+  function x11ShortcutForCodes(codes) {
+    const normalized = [...codes].sort((left, right) => left - right);
+    for (const [id, shortcut] of x11WatcherBindings) {
+      const watched = [...shortcut.codes].sort((left, right) => left - right);
+      if (
+        normalized.length === watched.length &&
+        normalized.every((code, index) => code === watched[index])
+      )
+        return id;
+    }
+    return null;
+  }
+
+  function waitForX11Suppression(id, phase, command, message) {
+    if (!x11Watcher?.stdin.writable)
+      return Promise.reject(new Error("X11 shortcut observer is not available"));
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        const pending = x11SuppressionWaiters.get(id);
+        if (pending) {
+          delete pending[phase];
+          if (Object.keys(pending).length === 0)
+            x11SuppressionWaiters.delete(id);
+        }
+        reject(new Error(message));
+      }, 1000);
+      const pending = x11SuppressionWaiters.get(id) ?? {};
+      pending[phase] = {
+        resolve: () => {
+          clearTimeout(timeout);
+          delete pending[phase];
+          if (Object.keys(pending).length === 0)
+            x11SuppressionWaiters.delete(id);
+          resolve();
+        },
+        reject: (error) => {
+          clearTimeout(timeout);
+          delete pending[phase];
+          if (Object.keys(pending).length === 0)
+            x11SuppressionWaiters.delete(id);
+          reject(error);
+        },
+      };
+      x11SuppressionWaiters.set(id, pending);
+      if (!x11Watcher.stdin.write(`${command}\t${id}\n`)) {
+        pending[phase].reject(
+          new Error("X11 shortcut observer stopped during synthetic-key suppression"),
+        );
+      }
+    });
+  }
+
+  async function suppressSyntheticX11Shortcut(codes) {
+    const id = x11ShortcutForCodes(codes);
+    if (!id || !x11Watcher?.stdin.writable) return null;
+    await execute(x11Input, ["wait"], { timeout: 2500 });
+    await waitForX11Suppression(
+      id,
+      "armed",
+      "ignore",
+      "X11 shortcut observer did not arm synthetic-key suppression",
+    );
+    return id;
+  }
+
+  async function clearSyntheticX11Shortcut(id) {
+    if (!id || !x11Watcher?.stdin.writable) return;
+    try {
+      await waitForX11Suppression(
+        id,
+        "cleared",
+        "clear",
+        "X11 shortcut observer did not clear synthetic-key suppression",
+      );
+    } catch (error) {
+      console.error(error.message);
+    }
+  }
+
+  async function executeX11Input(codes, args, options) {
+    const suppressionId = await suppressSyntheticX11Shortcut(codes);
+    try {
+      await execute(x11Input, args, options);
+    } finally {
+      await clearSyntheticX11Shortcut(suppressionId);
+    }
+  }
+
+  async function simulateShortcut(codes) {
+    const modifierCodes = new Map([
+      [160, "Shift"],
+      [161, "Shift"],
+      [162, "Control"],
+      [163, "Control"],
+      [164, "Alt"],
+      [165, "Alt"],
+      [91, "Super"],
+      [92, "Super"],
+    ]);
+    const keycode = codes.find((code) => !modifierCodes.has(code));
+    if (keycode === undefined)
+      throw new Error("El atajo contextual necesita una tecla principal.");
+    const flags = codes
+      .map((code) => modifierCodes.get(code))
+      .filter((modifier) => modifier !== undefined);
+    await simulateKey({ keycode, flags });
+  }
+
+  function startX11Watcher(shortcuts) {
+    if (shortcuts.length === 0) return Promise.resolve();
+    const args = ["watch"];
+    const byId = new Map();
+    for (const shortcut of shortcuts) {
+      args.push(shortcut.id, shortcut.codes.join(","));
+      byId.set(shortcut.id, shortcut);
+    }
+    const child = spawn(x11Input, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    child.stdin.on("error", () => {});
+    x11Watcher = child;
+    x11WatcherBindings.clear();
+    for (const [id, shortcut] of byId) x11WatcherBindings.set(id, shortcut);
+    let childReady = false;
+    createInterface({ input: child.stdout }).on("line", (line) => {
+      if (x11Watcher !== child) return;
+      const [type, id] = line.split("\t");
+      if (type === "armed" || type === "cleared") {
+        const phase = type;
+        x11SuppressionWaiters.get(id)?.[phase]?.resolve();
+        return;
+      }
+      if (type === "ready") {
+        childReady = true;
+        return;
+      }
+      const shortcut = byId.get(id);
+      if (shortcut && (type === "press" || type === "release"))
+        forwardContextualShortcut(id, shortcut, type === "release");
+    });
+    child.stderr.on("data", (data) =>
+      console.error(data.toString().trim()),
+    );
+    child.on("error", (error) =>
+      console.error(`X11 shortcut observer failed: ${error.message}`),
+    );
+    child.once("close", () => {
+      if (x11Watcher !== child) return;
+      x11Watcher = null;
+      x11WatcherBindings.clear();
+      for (const pending of x11SuppressionWaiters.values())
+        for (const waiter of Object.values(pending))
+          waiter.reject(new Error("X11 shortcut observer stopped during synthetic-key suppression"));
+      x11SuppressionWaiters.clear();
+      releaseContextualKeys();
+      if (!shuttingDown) {
+        shortcutSignature = "";
+        setTimeout(
+          () =>
+            registerShortcuts().catch((error) =>
+              console.error(`Linux shortcut recovery failed: ${error.message}`),
+            ),
+          5000,
+        );
+      }
+    });
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        child.kill();
+        reject(new Error("X11 shortcut observer did not become ready"));
+      }, 1000);
+      child.stdout.once("data", (data) => {
+        if (data.toString("utf8").startsWith("ready\n")) {
+          clearTimeout(timeout);
+          resolve();
+        }
+      });
+      child.once("close", (code) => {
+        clearTimeout(timeout);
+        if (!childReady) reject(new Error(`X11 shortcut observer exited before readiness (${code})`));
+      });
+      timeout.unref?.();
+    });
+  }
+
+  async function stopX11Watcher() {
+    const previous = x11Watcher;
+    if (!previous) return;
+    x11Watcher = null;
+    for (const pending of x11SuppressionWaiters.values())
+      for (const waiter of Object.values(pending))
+        waiter.reject(new Error("X11 shortcut observer stopped during synthetic-key suppression"));
+    x11SuppressionWaiters.clear();
+    x11WatcherBindings.clear();
+    releaseContextualKeys();
+    await new Promise((resolve) => {
+      const timeout = setTimeout(() => previous.kill("SIGKILL"), 1000);
+      previous.once("close", () => {
+        clearTimeout(timeout);
+        resolve();
+      });
+      if (previous.stdin.writable) previous.stdin.end("stop\n");
+      else previous.kill();
+      timeout.unref?.();
+    });
+  }
+
+  function monitorContextualState() {
+    if (shuttingDown || helper?.connected !== true) return;
+    if (contextualStatePoll) return;
+    contextualStatePoll = setInterval(() => {
+      if (shuttingDown || helper?.connected !== true) {
+        clearInterval(contextualStatePoll);
+        contextualStatePoll = null;
+        return;
+      }
+      const state = contextualState();
+      const signature = contextStateSignature(state);
+      if (signature !== contextualStateSignature) {
+        contextualStateSignature = signature;
+        registerShortcuts().catch((error) =>
+          console.error(`Linux shortcut refresh failed: ${error.message}`),
+        );
+      }
+      if (state.undoDeadline !== null)
+        contextualStatePollUntil = Math.max(
+          contextualStatePollUntil,
+          state.undoDeadline + 100,
+        );
+      if (contextualUndoWasAvailable && !state.undo)
+        contextualStatePollUntil = Date.now();
+      contextualUndoWasAvailable = state.undo;
+      if (
+        !dictationShortcutWindow &&
+        !state.dismiss &&
+        !state.undo &&
+        Date.now() >= contextualStatePollUntil
+      ) {
+        clearInterval(contextualStatePoll);
+        contextualStatePoll = null;
+      }
+    }, 100);
+    contextualStatePoll.unref?.();
+  }
+
+  function monitorShortcutTriggeredPolish() {
+    contextualStatePollUntil = Math.max(
+      contextualStatePollUntil,
+      Date.now() + 5000,
+    );
+    monitorContextualState();
+  }
+
+  function stopContextualStateMonitor() {
+    if (contextualStatePoll) clearInterval(contextualStatePoll);
+    contextualStatePoll = null;
+    contextualStatePollUntil = 0;
+    contextualUndoWasAvailable = false;
   }
 
   function registerShortcuts() {
@@ -631,13 +1048,21 @@ function install(integration) {
       shortcuts = { ...shortcuts, "162+164+68": "ptt" };
       integration.updatePreferences({ shortcuts });
     }
-    const signature = JSON.stringify(shortcuts);
-    if (signature === shortcutSignature && (shortcutsReady || portal)) return;
+    const context = contextualState();
+    const specialShortcuts = contextualShortcuts(context);
+    if (context.dismiss || context.undo) monitorContextualState();
+    const signature = JSON.stringify({ shortcuts, specialShortcuts });
+    if (
+      signature === shortcutSignature &&
+      (shortcutsReady || portal || x11Watcher)
+    )
+      return;
     shortcutSignature = signature;
+    contextualStateSignature = contextStateSignature(context);
     if (
       Object.entries(shortcuts).some(
         ([shortcut, action]) =>
-          !["dismiss", "paste_event", "copy_event", "undo"].includes(action) &&
+          !contextualOnlyActions.has(action) &&
           !accelerator(shortcut),
       )
     ) {
@@ -659,8 +1084,12 @@ function install(integration) {
         previous.kill();
       });
     }
+    await stopX11Watcher();
     if (process.env.WAYLAND_DISPLAY) {
       const bindings = new Map();
+      const contextualBindings = new Map(
+        specialShortcuts.map((shortcut) => [shortcut.id, shortcut]),
+      );
       const args = [appId];
       const hyprland = Boolean(process.env.HYPRLAND_INSTANCE_SIGNATURE);
       const existing = hyprland
@@ -677,11 +1106,7 @@ function install(integration) {
         paste_last_text: "Paste the last transcript",
         copy_last_text: "Copy the last transcript",
       };
-      for (const [shortcut, action] of Object.entries(shortcuts)) {
-        if (["dismiss", "paste_event", "copy_event", "undo"].includes(action))
-          continue;
-        const binding = accelerator(shortcut);
-        if (!binding) continue;
+      const existingBinding = (binding) => {
         const parts = binding.split("+");
         const mask = parts.reduce(
           (total, part) =>
@@ -691,17 +1116,18 @@ function install(integration) {
         const key = parts.find(
           (part) => !["Shift", "Control", "Alt", "Super"].includes(part),
         );
-        if (
-          existing.some(
-            (entry) =>
-              entry.modmask === mask &&
-              entry.key?.toLowerCase() === key?.toLowerCase(),
-          )
-        ) {
+        return existing.some(
+          (entry) =>
+            entry.modmask === mask &&
+            entry.key?.toLowerCase() === key?.toLowerCase(),
+        );
+      };
+      const addBinding = (id, binding, description, codes, passthrough) => {
+        if (hyprland && existingBinding(binding)) {
           integration.notifyError(
             `El atajo ${binding} ya está en uso. Cámbialo en Ajustes.`,
           );
-          continue;
+          return false;
         }
         const trigger = binding
           .split("+")
@@ -712,13 +1138,34 @@ function install(integration) {
               ] ?? part,
           )
           .join("+");
-        bindings.set(shortcut, shortcut.split("+").map(Number));
-        args.push(
+        bindings.set(id, codes);
+        args.push(id, trigger, description, passthrough ? "passthrough" : "-");
+        return true;
+      };
+      for (const [shortcut, action] of Object.entries(shortcuts)) {
+        if (contextualOnlyActions.has(action)) continue;
+        const binding = accelerator(shortcut);
+        if (!binding) continue;
+        const codes = configuredCodes(shortcut);
+        if (!codes) continue;
+        addBinding(
           shortcut,
-          trigger,
+          binding,
           descriptions[action] ?? `Wispr Flow: ${action}`,
+          codes,
+          false,
         );
       }
+      for (const shortcut of specialShortcuts)
+        addBinding(
+          shortcut.id,
+          shortcut.binding,
+          shortcut.action === "dismiss"
+            ? "Cancel dictation"
+            : "Undo last Polish insertion",
+          shortcut.codes,
+          true,
+        );
       const child = spawn(waylandShortcuts, args, {
         stdio: ["ignore", "pipe", "pipe"],
         env: {
@@ -737,9 +1184,17 @@ function install(integration) {
           shortcutsReady = registered.size > 0;
           console.log(`Wayland shortcuts registered: ${registered.size}`);
         }
+        const contextual = contextualBindings.get(id);
+        if (contextual && (type === "press" || type === "release")) {
+          if (type !== "press" || !replayingPortalShortcuts.has(id))
+            forwardContextualShortcut(id, contextual, type === "release");
+          return;
+        }
         const codes = bindings.get(id);
-        if (codes && (type === "press" || type === "release"))
+        if (codes && (type === "press" || type === "release")) {
           emitKeys(codes, type === "release");
+          if (type === "press") monitorShortcutTriggeredPolish();
+        }
         if (type === "release" && shortcuts[id] === "copy_last_text") {
           const text = integration.getState().lastTranscription;
           if (text) {
@@ -779,14 +1234,14 @@ function install(integration) {
       return;
     }
     for (const [shortcut, action] of Object.entries(shortcuts)) {
-      if (["dismiss", "paste_event", "copy_event", "undo"].includes(action))
-        continue;
+      if (contextualOnlyActions.has(action)) continue;
       const binding = accelerator(shortcut);
       if (!binding) continue;
       const bound = globalShortcut.register(binding, async () => {
         const codes = shortcut.split("+").map(Number);
         if (codes.every((code) => pressed.has(code))) return;
         emitKeys(codes, false);
+        monitorShortcutTriggeredPolish();
         const symbols = binding.split("+").map(
           (key) =>
             ({
@@ -808,6 +1263,7 @@ function install(integration) {
       if (bound) registered.add(binding);
       else console.error(`Linux shortcut could not be registered: ${binding}`);
     }
+    await startX11Watcher(specialShortcuts);
     shortcutsReady = registered.size > 0;
     console.log(`Linux shortcuts registered: ${[...registered].join(", ")}`);
   }
@@ -845,8 +1301,23 @@ function install(integration) {
         { timeout: 3000 },
       );
     } else {
-      await execute(
-        x11Input,
+      const codes = [
+        ...payload.flags.map((flag) =>
+          ({
+            ctrl: 162,
+            control: 162,
+            shift: 160,
+            alt: 164,
+            option: 164,
+            super: 91,
+            cmd: 91,
+            command: 91,
+          })[flag.toLowerCase()],
+        ),
+        payload.keycode,
+      ];
+      await executeX11Input(
+        codes,
         [
           "key",
           ...modifiers.map(
@@ -903,8 +1374,8 @@ function install(integration) {
           { timeout: 3000 },
         );
       } else {
-        await execute(
-          x11Input,
+        await executeX11Input(
+          [162, ...(terminal ? [160] : []), 86],
           terminal ? ["key", "Control_L", "Shift_L", "v"] : ["paste"],
           { timeout: 3000 },
         );
@@ -1026,10 +1497,20 @@ function install(integration) {
       case "RecordingStarted":
         return { ACK: true };
       case "DictationStop":
+        dictationShortcutWindow = false;
+        monitorContextualState();
+        registerShortcuts().catch((error) =>
+          console.error(`Linux shortcut refresh failed: ${error.message}`),
+        );
         stopMediaForDictation();
         playSound("PlayDictationStopSound");
         return { ACK: true };
       case "DictationStart": {
+        dictationShortcutWindow = true;
+        monitorContextualState();
+        registerShortcuts().catch((error) =>
+          console.error(`Linux shortcut refresh failed: ${error.message}`),
+        );
         startMediaForDictation();
         playSound("PlayDictationStartSound");
         const info = await activeApp();
@@ -1052,6 +1533,7 @@ function install(integration) {
       }
       case "PasteText":
         await serializeInput(() => paste(payload));
+        monitorShortcutTriggeredPolish();
         return { ACK: true };
       case "SimulateKeyPress":
         await serializeInput(() => simulateKey(payload));
@@ -1074,6 +1556,14 @@ function install(integration) {
         });
       case "HelperAppShutdown":
         helperIntervalsRunning = false;
+        helperClosing = true;
+        dictationShortcutWindow = false;
+        stopContextualStateMonitor();
+        releasePressedKeys();
+        void stopX11Watcher();
+        registerShortcuts().catch((error) =>
+          console.error(`Linux shortcut refresh failed: ${error.message}`),
+        );
         stopClipboardMonitor();
         stopMediaForDictation();
         setTimeout(() => send({ type: "shutdown" }), 50);
@@ -1085,6 +1575,7 @@ function install(integration) {
 
   app.on("wispr-linux-helper-created", (child) => {
     helper = child;
+    helperClosing = false;
     flowFetchEnabled = false;
     helperIntervalsRunning = false;
     stopClipboardMonitor();
@@ -1112,9 +1603,32 @@ function install(integration) {
     child.once("close", () => {
       stopMediaForDictation();
       resetClipboardMonitorForHelper(child);
-      if (helper === child) helper = null;
+      if (helper === child) {
+        helper = null;
+        helperClosing = true;
+        dictationShortcutWindow = false;
+        stopContextualStateMonitor();
+        releaseContextualKeys();
+        contextualStateSignature = "";
+        void stopX11Watcher();
+        registerShortcuts().catch((error) =>
+          console.error(`Linux shortcut cleanup failed: ${error.message}`),
+        );
+      }
     });
-    child.once("disconnect", () => resetClipboardMonitorForHelper(child));
+    child.once("disconnect", () => {
+      resetClipboardMonitorForHelper(child);
+      if (helper !== child) return;
+      helperClosing = true;
+      dictationShortcutWindow = false;
+      stopContextualStateMonitor();
+      releasePressedKeys();
+      contextualStateSignature = "";
+      void stopX11Watcher();
+      registerShortcuts().catch((error) =>
+        console.error(`Linux shortcut cleanup failed: ${error.message}`),
+      );
+    });
   });
 
   app.on("web-contents-created", (_event, contents) => {
@@ -1127,6 +1641,10 @@ function install(integration) {
     });
   });
   app.once("will-quit", () => {
+    dictationShortcutWindow = false;
+    stopContextualStateMonitor();
+    releasePressedKeys();
+    void stopX11Watcher();
     if (!process.env.WAYLAND_DISPLAY) {
       for (const shortcut of registered) globalShortcut.unregister(shortcut);
     }
