@@ -29,6 +29,7 @@ for script in "$root/install.sh" "$root/uninstall.sh" "$root/bin/wispr-flow" \
 done
 for module in "$root/runtime/main.cjs" "$root/runtime/platform.cjs" \
 	"$root/runtime/helper.cjs" "$root/runtime/media.cjs" \
+	"$root/runtime/meeting-audio.cjs" \
 	"$root/tests/inspect-main.mjs"; do
 	node --check "$module"
 done
@@ -62,7 +63,7 @@ bash -c '
 	[[ $install == whsprflow-arch.install ]]
 	[[ ${#source[@]} -eq ${#sha256sums[@]} ]]
 	[[ ${noextract[*]} == "WisprFlow-$2-full.nupkg electron-v$3-linux-x64.zip" ]]
-	for dependency in hyprland wl-clipboard wtype xdg-desktop-portal-hyprland; do
+	for dependency in hyprland libpulse wl-clipboard wtype xdg-desktop-portal-hyprland; do
 		[[ " ${depends[*]} " == *" $dependency "* ]]
 	done
 	for dependency in asar gcc nodejs pkgconf python unzip; do
@@ -105,7 +106,7 @@ cmp "$root/LICENSE" "$aur_dir/LICENSES/0BSD.txt"
 
 python3 "$root/scripts/aur-package.py" stage "$tmp/aur"
 for name in PKGBUILD .SRCINFO whsprflow-arch.install assemble-app.sh patch-bundle.py \
-	platform.cjs wayland-shortcuts.c atspi-text.c media.cjs wispr-flow LICENSE; do
+	platform.cjs wayland-shortcuts.c atspi-text.c media.cjs meeting-audio.cjs wispr-flow LICENSE; do
 	[[ -f $tmp/aur/$name ]]
 done
 

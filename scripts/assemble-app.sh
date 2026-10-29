@@ -114,7 +114,7 @@ canonical_file() {
 nupkg="$(canonical_file "$nupkg" 'El NUPKG')"
 electron_zip="$(canonical_file "$electron_zip" 'El ZIP de Electron')"
 sqlite_bin="$(canonical_file "$sqlite_bin" 'El modulo SQLite')"
-for support_file in main.cjs platform.cjs helper.cjs helper-launcher \
+for support_file in main.cjs platform.cjs helper.cjs meeting-audio.cjs helper-launcher \
 	x11-input.c wayland-shortcuts.c atspi-text.c media.cjs; do
 	[[ -f $script_dir/runtime/$support_file ]] \
 		|| die "Falta runtime/$support_file."
@@ -170,7 +170,7 @@ actual_version="$(node -e 'process.stdout.write(require(process.argv[1]).version
 
 main_bundle="$work_dir/app/.webpack/main/index.js"
 [[ -f $main_bundle ]] || die 'app.asar no contiene el bundle principal esperado.'
-python3 "$script_dir/scripts/patch-bundle.py" "$main_bundle"
+python3 "$script_dir/scripts/patch-bundle.py" --app-dir "$work_dir/app" "$main_bundle"
 
 # The Linux layer becomes the entry point and loads the patched bundle.
 install -m 0644 "$script_dir/runtime/main.cjs" "$work_dir/app/linux-main.cjs"
@@ -192,7 +192,9 @@ install -m 0755 "$sqlite_bin" "$native_dir/node_sqlite3.node"
 rm -f "$work_dir/app/.webpack/main/native_modules/lib"/crypt32-*.node
 
 for script in "$main_bundle" "$work_dir/app/linux-main.cjs" \
-	"$work_dir/app/linux-platform.cjs" "$script_dir/runtime/media.cjs"; do
+	"$work_dir/app/linux-platform.cjs" "$script_dir/runtime/media.cjs" \
+	"$script_dir/runtime/meeting-audio.cjs" \
+	"$work_dir/app/.webpack/renderer/hub/preload.js"; do
 	node --check "$script"
 done
 for renderer in "$work_dir"/app/.webpack/renderer/*/index.js; do
@@ -218,6 +220,8 @@ fi
 info 'Compilando los helpers nativos Linux'
 install -m 0644 "$script_dir/runtime/helper.cjs" "$resources_dst/linux-helper.cjs"
 install -m 0644 "$script_dir/runtime/media.cjs" "$resources_dst/linux-media.cjs"
+install -m 0644 "$script_dir/runtime/meeting-audio.cjs" \
+	"$resources_dst/linux-meeting-audio.cjs"
 install -m 0755 "$script_dir/runtime/helper-launcher" "$resources_dst/linux-helper-launcher"
 mkdir -p "$resources_dst/bin"
 cc -O2 -Wall -Wextra -Werror "$script_dir/runtime/x11-input.c" \
@@ -241,6 +245,7 @@ for runtime_file in \
 	"$resources_dst/app.asar.unpacked/.webpack/main/native_modules/build/Release/node_sqlite3.node" \
 	"$resources_dst/linux-helper.cjs" \
 	"$resources_dst/linux-media.cjs" \
+	"$resources_dst/linux-meeting-audio.cjs" \
 	"$resources_dst/linux-helper-launcher" \
 	"$resources_dst/bin/linux-x11-input" \
 	"$resources_dst/bin/linux-wayland-shortcuts" \
