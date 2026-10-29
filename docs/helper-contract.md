@@ -1,0 +1,653 @@
+# Contrato IPC app ↔ helper nativo (Wispr Flow 1.6.1264)
+
+Inventario del contrato entre el proceso principal de Electron de Wispr Flow
+1.6.1264 y su helper nativo (en Windows, `Release/Wispr Flow Helper.exe`, .NET),
+junto con su grado de cobertura en tres helpers de Linux:
+
+- **A**: el helper de este fork, con lógica en `runtime/platform.cjs` dentro del
+  proceso principal y el puente de framing en `runtime/helper.cjs`. El ensamblado
+  los instala como `linux-platform.cjs` y `resources/linux-helper.cjs`.
+- **B**: [`wispr-flow-linux/helper`](https://github.com/wispr-flow-linux/helper)
+  (Rust) @ `fa93fcf31d9ee7a9591a8dce1852f815d1b0dec5`.
+- **kukapu (referencia histórica)**: `kukapu/whsprflow-arch` @
+  `3feadbdeea975cfd232d03212f9c0d709e51998f` usa B (con
+  `patches/helper/terminal-paste.patch` y `patches/helper/uinput.rs`) y los parches
+  de bundle del port @ `6fb43cd809f8319a9e05da4b4e7a2d3264c126ab`. **Esos parches
+  apuntan a 1.6.957, no a 1.6.1264** (ver §4.3). Este fork ya no usa esos parches
+  ni el helper B: incluye A y su propio `scripts/patch-bundle.py`.
+
+Todo lo que no se ha leído directamente en el código está marcado como
+**(inferido)**.
+
+---
+
+## 1. Método
+
+### 1.1 Fuentes y obtención reproducible
+
+El bundle y los binarios se inspeccionan como datos de sólo lectura; no se ejecutan.
+Para reconstruir las fuentes desde una máquina nueva, elige un directorio de trabajo
+`WORK` y descarga el NUPKG oficial. `RELEASES` publica el SHA-1 y el tamaño de cada
+archivo:
+
+```sh
+set -euo pipefail
+WORK="$(mktemp -d)"
+VERSION=1.6.1264
+BASE=https://dl.wisprflow.com/wispr-flow/win32/x64
+NUPKG="WisprFlow-${VERSION}-full.nupkg"
+mkdir -p "$WORK/nupkg"
+curl -fL "$BASE/RELEASES" -o "$WORK/RELEASES"
+MATCH=$(awk -v name="$NUPKG" '$2 == name { print; count++ } END { if (count != 1) exit 1 }' "$WORK/RELEASES")
+read -r EXPECTED_SHA1 RELEASE_FILENAME EXPECTED_SIZE <<<"$MATCH"
+test "$RELEASE_FILENAME" = "$NUPKG"
+curl -fL "$BASE/$NUPKG" -o "$WORK/$NUPKG"
+test "$(wc -c < "$WORK/$NUPKG")" -eq "$EXPECTED_SIZE"
+(cd "$WORK" && printf '%s  %s\n' "$EXPECTED_SHA1" "$NUPKG" | sha1sum -c -)
+unzip -q "$WORK/$NUPKG" 'lib/net45/resources/app.asar' 'lib/net45/resources/Release/Wispr Flow Helper.exe' -d "$WORK/nupkg"
+npx --yes @electron/asar@4.3.1 extract "$WORK/nupkg/lib/net45/resources/app.asar" "$WORK/pristine"
+```
+
+Obtén también las revisiones de referencia:
+
+```sh
+git clone https://github.com/wispr-flow-linux/helper.git "$WORK/helper"
+git -C "$WORK/helper" checkout --detach fa93fcf31d9ee7a9591a8dce1852f815d1b0dec5
+git clone https://github.com/kukapu/whsprflow-arch.git "$WORK/kukapu"
+git -C "$WORK/kukapu" checkout --detach 3feadbdeea975cfd232d03212f9c0d709e51998f
+git clone https://github.com/wispr-flow-linux/wispr-flow-linux.git "$WORK/port"
+git -C "$WORK/port" checkout --detach 6fb43cd809f8319a9e05da4b4e7a2d3264c126ab
+```
+
+| Fuente | Ruta reproducible |
+|---|---|
+| Bundle principal 1.6.1264 | `$WORK/pristine/.webpack/main/index.js` |
+| Renderer hub 1.6.1264 | `$WORK/pristine/.webpack/renderer/hub/index.js` |
+| Helper de Windows 1.6.1264 (PE32+ .NET; sólo se extraen cadenas) | `$WORK/nupkg/lib/net45/resources/Release/Wispr Flow Helper.exe` |
+| Helper A (fuente de este repositorio) | `runtime/platform.cjs`, `runtime/helper.cjs` |
+| Helper B | `$WORK/helper/src` |
+| Kukapu y parches del port que usaba | `$WORK/kukapu` y `$WORK/port` |
+
+Las citas al bundle usan **anclas literales** (subcadenas que se pueden buscar con
+`grep -F`), no offsets, porque los offsets cambian entre versiones.
+
+### 1.2 Contrato de transporte (leído del bundle)
+
+- La app escribe en `stdin` del helper; el helper responde por el **fd 3**.
+- Framing: `JSON.stringify(msg, null, 2)`, escape `+`→`+1` y luego `|`→`+2`, delimitador
+  `|` (ancla: `escapeMessage(e){return e.replaceAll(Ke,`). La app no envía mensajes de
+  más de 100 000 caracteres (`e.length>1e5`).
+- Sobres: `{HelperAPIRequest:{uuid,<Tipo>:{payload}|true}}` y
+  `{HelperAPIResponse:{uuid,<Tipo>:…}}`. En ambos sentidos se usa
+  `HelperAPIRequest` para *iniciar* un intercambio; el helper también emite
+  `HelperAPIRequest` (eventos) y la app los responde con `{uuid,ACK:true}`.
+- **Validación estricta.** Todo mensaje entrante pasa por el conversor quicktype
+  (`static toHelperAPI(e){return W(JSON.parse(e),G("HelperAPI"),P)}`). Los
+  objetos son `additional:!1`, así que **una clave desconocida, un tipo incorrecto
+  o un valor fuera de un enum invalida el mensaje entero**; la app lo registra como
+  `Failed to parse HelperAPI message` y lo descarta. Si era una respuesta, la
+  petición queda pendiente hasta su timeout. En los eventos
+  `PlayDictationStartSound` y `PlayDictationStopSound` el cuerpo debe ser el booleano
+  literal `true`; `{payload:true}` no cumple el esquema.
+- Cliente de peticiones (`async function y(e,t,n,r)` en el módulo `26181`): cada
+  wrapper declara un extractor (`e=>e.TextBoxInfo?.payload`) y un valor por defecto.
+  Si la respuesta no contiene el campo esperado (p. ej. un `ACK` genérico), se usa el
+  default (`missing_response`); si hay error o timeout se usa el default, salvo con
+  `propagateError`.
+- Timeout por defecto **3000 ms** (`static defaultRequestTimeoutMs=3e3`).
+- Keepalive: si pasan 2 s sin ninguna respuesta del helper, la app envía `IsReady`;
+  a los 15 s sin respuestas mata y relanza el helper
+  (`KEEPALIVE_PING_THRESHOLD_MS=2e3`, `KEEPALIVE_RELAUNCH_THRESHOLD_MS=15e3`).
+- `HelperAPIError.payload.type` es un enum con un único valor: `"SOME_ERROR_TYPES"`
+  (`HelperAPIErrorType:["SOME_ERROR_TYPES"]`). `params.code="NO_HANDLER_REGISTERED"`
+  es el código que usa el helper de Windows para tipos desconocidos.
+- Los mensajes helper→app sin handler en la app se registran como
+  `No handler found for request type` y **no reciben respuesta**.
+
+### 1.3 Extracción reproducible
+
+Guarda los dos scripts siguientes **fuera** del directorio del bundle y ejecútalos
+con `python3 -I` (sólo leen texto; no evalúan nada del bundle).
+
+`inventory.py`: tipos del esquema, mapa de handlers y sitios de envío.
+
+```python
+# Usage: python3 -I inventory.py <.webpack/main/index.js>
+import re,sys
+s=open(sys.argv[1],encoding='utf-8').read()
+def props(name):
+    i=s.find(name+':Q([');j=i+len(name)+4;d=1;k=j
+    while d:
+        d+={'[':1,']':-1}.get(s[k],0);k+=1
+    return [m for m in re.findall(r'\{json:"([^"]+)"',s[j:k-1]) if m not in('uuid','sentryTrace','sentryBaggage')]
+req=props('HelperAPIRequest'); resp=props('HelperAPIResponse')
+a=s.find('=new Map([["TextBoxInfo"'); b=s.find(']]);',a)
+handled=re.findall(r'\["([A-Z][A-Za-z]*)",(?:async )?e=>',s[a:b])
+m=s.find('"use strict";n.r(t),n.d(t,{activateRunningApp:'); me=s.find('},48399(e,t,n){',m)
+mod=s[m:me]
+sent={}
+for t in re.findall(r'sendHelperRequest\)\("([A-Za-z]+)"',s): sent.setdefault(t,set()).add('sendHelperRequest')
+for t in re.findall(r'\by\("([A-Za-z]+)"',mod): sent.setdefault(t,set()).add('wrapper y()')
+for t in re.findall(r'\bue\("([A-Za-z]+)"',mod): sent.setdefault(t,set()).add('wrapper ue()')
+for t in re.findall(r'sendRequest(?:Async)?\(\{uuid:crypto\.randomUUID\(\),([A-Za-z]+):',s): sent.setdefault(t,set()).add('sendRequestAsync literal')
+for t in re.findall(r'\{uuid:crypto\.randomUUID\(\),([A-Za-z]+):!0\}',mod): sent.setdefault(t,set()).add('sendRequest literal')
+print('schema HelperAPIRequest types:',len(req)); print('schema HelperAPIResponse types:',len(resp))
+print('handler map (helper->app):',len(handled)); print('app->helper sent:',len(sent))
+for t in sorted(sent): print('  SENT',t,sorted(sent[t]))
+print('schema request types neither sent nor handled:',[t for t in req if t not in sent and t not in handled])
+print('handled:',handled)
+```
+
+En otra versión hay que revisar dos anclas: el nombre del módulo de wrappers
+(`activateRunningApp:` como primera exportación) y el módulo que le sigue
+(`48399(e,t,n){`). Comprobaciones complementarias:
+
+```sh
+MAIN="$WORK/pristine/.webpack/main/index.js"
+grep -o 'sendHelperRequest)("[A-Za-z]*"' "$MAIN" | sort | uniq -c        # 18 tipos / 45 sitios
+grep -o 'sendHelperRequest)([^"][^,)]\{0,40\}' "$MAIN"              # debe salir vacío (no hay envíos con tipo dinámico)
+grep -ob '\["[A-Z][A-Za-z]*",\(async \)?e=>' "$MAIN"                 # entradas del mapa de handlers
+grep -o 'HelperAPIErrorType:\[[^]]*\]' "$MAIN"
+# Contexto de un sitio (300 caracteres antes y 150 después):
+python3 -I -c 'import re,sys;s=open(sys.argv[1]).read();[print(s[m.start()-300:m.end()+150],"\n---") for m in re.finditer(sys.argv[2],s)]' "$MAIN" 'sendHelperRequest\)\("DictationStart"' 
+```
+
+Helper de Windows (sólo cadenas; no se ejecuta):
+
+```sh
+HELPER_WIN="$WORK/nupkg/lib/net45/resources/Release/Wispr Flow Helper.exe"
+strings -a -n 6 "$HELPER_WIN"  > "$WORK/helper-ascii.txt"     # nombres de métodos/tipos .NET
+strings -a -el -n 6 "$HELPER_WIN" > "$WORK/helper-utf16.txt"  # literales (logs)
+python3 -I -c 'import re,sys;s=open(sys.argv[1],encoding="latin1").read();print("\n".join(sorted(set(re.findall(r"Send[A-Z][A-Za-z]*?Request",s)))))' "$WORK/helper-ascii.txt" # 26 emisores helper->app explícitos
+python3 -I -c 'import re,sys;s=open(sys.argv[1],encoding="latin1").read();print("\n".join(sorted(set(re.findall(r"[A-Za-z]*?Handler",s)))))' "$WORK/helper-ascii.txt" # handlers app->helper
+grep -n 'Playing dictation start sound' "$WORK/helper-utf16.txt"
+```
+
+`schema_validate.py`: parsea el literal `const V={…}` del esquema (análisis de
+texto puro) y valida mensajes de ejemplo con las mismas reglas que `W()` (enums
+estrictos y rechazo de claves adicionales). Se usó para validar las formas de los
+mensajes que emiten A y B (§2.3).
+
+```python
+# Usage: python3 -I schema_validate.py <index.js> <cases.json>   |   ... <index.js> --dump <TypeName>...
+import json,re,sys
+src=open(sys.argv[1],encoding='utf-8').read()
+start=src.find('const V={HelperAPI:Q(')+len('const V=')
+class P:
+    def __init__(s,t,i): s.t=t; s.i=i
+    def ws(s):
+        while s.t[s.i] in ' \n\t': s.i+=1
+    def peek(s,x): s.ws(); return s.t.startswith(x,s.i)
+    def eat(s,x):
+        s.ws()
+        if not s.t.startswith(x,s.i): raise SyntaxError(f'expected {x!r} at {s.i}')
+        s.i+=len(x)
+    def ident(s):
+        s.ws(); m=re.compile(r'[A-Za-z_$][\w$]*').match(s.t,s.i); s.i=m.end(); return m.group(0)
+    def string(s):
+        s.ws(); m=re.compile(r'"((?:[^"\\]|\\.)*)"').match(s.t,s.i); s.i=m.end(); return json.loads('"'+m.group(1)+'"')
+    def value(s):
+        s.ws(); t=s.t
+        if t.startswith('void 0',s.i): s.i+=6; return ('undef',)
+        if t.startswith('!0',s.i): s.i+=2; return ('lit',True)
+        if t.startswith('!1',s.i): s.i+=2; return ('lit',False)
+        if t[s.i]=='"': return ('lit',s.string())
+        if t[s.i]=='[':
+            s.eat('['); out=[]
+            while not s.peek(']'):
+                out.append(s.value())
+                if s.peek(','): s.eat(',')
+            s.eat(']'); return ('arr',out)
+        if t[s.i]=='{':
+            s.eat('{'); out={}
+            while not s.peek('}'):
+                k=s.ident(); s.eat(':'); out[k]=s.value()
+                if s.peek(','): s.eat(',')
+            s.eat('}'); return ('obj',out)
+        m=re.compile(r'-?\d+(?:\.\d+)?(?:e\d+)?').match(t,s.i)
+        if m: s.i=m.end(); return ('lit',float(m.group(0)))
+        name=s.ident()
+        if name=='null': return ('lit',None)
+        if name=='Date': return ('date',)
+        s.eat('('); args=[]
+        while not s.peek(')'):
+            args.append(s.value())
+            if s.peek(','): s.eat(',')
+        s.eat(')'); return ('call',name,args)
+V=P(src,start).value()[1]
+def conv(v):
+    k=v[0]
+    if k=='call':
+        n,a=v[1],v[2]
+        if n=='G': return {'ref':a[0][1]}
+        if n=='j': return {'union':[conv(x) for x in a]}
+        if n=='U': return {'array':conv(a[0])}
+        if n=='Q': return {'props':{pp[1]['json'][1]:conv(pp[1]['typ']) for pp in a[0][1]},'additional':conv(a[1])}
+        if n=='H': return {'props':{},'additional':conv(a[0])}
+        raise ValueError(n)
+    return {'undef':'UNDEF','lit':v[-1],'date':'DATE'}.get(k) if k!='arr' else {'enum':[x[1] for x in v[1]]}
+S={name:conv(t) for name,t in V.items()}
+UND=object()
+def jt(x): return 'undefined' if x is UND else 'boolean' if isinstance(x,bool) else 'number' if isinstance(x,(int,float)) else 'string' if isinstance(x,str) else 'object'
+def check(val,typ,path):
+    while isinstance(typ,dict) and 'ref' in typ: typ=S[typ['ref']]
+    if typ=='any' or typ=='DATE': return []
+    if typ is None: return [] if val is None else [f'{path}: expected null']
+    if typ is False: return [f'{path}: unexpected key']
+    if typ=='UNDEF': return [] if val is UND else [f'{path}: expected undefined']
+    if isinstance(typ,dict) and 'enum' in typ: return [] if val in typ['enum'] else [f'{path}: {val!r} not in enum']
+    if isinstance(typ,dict) and 'union' in typ:
+        return [] if any(not check(val,m,path) for m in typ['union']) else [f'{path}: no union member matches']
+    if isinstance(typ,dict) and 'array' in typ:
+        return [f'{path}: expected array'] if not isinstance(val,list) else [e for i,x in enumerate(val) for e in check(x,typ['array'],f'{path}[{i}]')]
+    if isinstance(typ,dict) and 'props' in typ:
+        if not isinstance(val,dict): return [f'{path}: expected object']
+        errs=[e for k,t in typ['props'].items() for e in check(val.get(k,UND),t,f'{path}.{k}')]
+        return errs+[e for k in val if k not in typ['props'] for e in check(val[k],typ['additional'],f'{path}.{k}')]
+    return [] if jt(val)==jt(typ) else [f'{path}: expected {jt(typ)} got {jt(val)}']
+if sys.argv[2]=='--dump':
+    for n in sys.argv[3:]: print(n,json.dumps(S[n]))
+else:
+    for name,msg in json.load(open(sys.argv[2])).items():
+        e=check(msg,{'ref':'HelperAPI'},'$'); print('OK  ' if not e else 'FAIL',name,e[:3])
+```
+
+### 1.4 Resultados globales
+
+| Medida | Valor |
+|---|---|
+| Claves de `HelperAPIRequest` en el esquema (sin `uuid`/`sentryTrace`/`sentryBaggage`) | 104 |
+| Claves de `HelperAPIResponse` (sin `uuid`) | 29 |
+| Tipos app→helper que **la app envía de verdad** | **53** |
+| Entradas del mapa de handlers helper→app (`Fe=new Map([...])`) | **48** (reproducido con `inventory.py`; lista completa en §3) |
+| Tipos del esquema ni enviados ni manejados | 3: `FireHaptic`, `StoreFocusedAppAndElement`, `FocusStoredAppAndElement` (heredados; la app no envía los dos últimos; el helper de Windows conserva handlers con esos nombres y `FireHapticHandler`) |
+
+Puertas de plataforma en el main: `tD` = macOS y `H8` = Windows. Evidencia:
+`platform:d.H8?"windows":d.tD?"macos":"unknown"` y `r.tD?"Command":"Control"`. En Linux ambas son falsas y muchas ramas, como
+`"darwin"!==t&&"win32"!==t` → `return null`, ni siquiera envían la petición. La
+columna «¿Linux?» de §2 refleja esas puertas en el bundle **sin parchear**. Los
+parches `mac-gates.sh` y `linux-renderer-treat-as-windows.sh` del port fijado para la
+versión histórica de kukapu pueden cambiar algunas puertas (inferido); este fork
+actual usa `scripts/patch-bundle.py`.
+
+### 1.5 Lectura del helper de Windows (referencia de paridad)
+
+- Emisores explícitos helper→app (`Send…Request`): 26 tipos. AppInfoUpdate
+  (también vía `SendAppChangeNotificationRequest`), AppContextUpdate,
+  AudioCodecChanged, ConsentChatMessageOutcome, CursorContextUpdate,
+  DictatedTextVerification, GetDictatedTextPosition, HardwareInfoUpdate,
+  HolderClickObserved, IsMediaPlayingUpdate, KeypressEvent, MeetingSpeakerChange,
+  MeetingSpeakerSourceReport, MeetingWindowBindReport, MicrophoneHoldersChanged,
+  NativeCallSnapshotCompleted, PasteAnalytics, PasteBlocked, PasteOutcome,
+  **PlayDictationStartSound**, **PlayDictationStopSound**, TabStripRowChanged,
+  TeamsMeetingAudioChanged, TextBoxInfo (`SendTextboxInfoRequest`), UpdateEditedText.
+- **Sonidos de dictado.** En 1.6.1264 la app sólo los reproduce cuando el helper
+  envía `PlayDictationStartSound`/`PlayDictationStopSound`. Son las únicas
+  apariciones de `Y6.PlayDictationSt*Sound` en el main, y el hub los reproduce con
+  `cy.playDictationStartSound()` si `enableSounds`. El helper de Windows contiene los
+  métodos `DictationStartHandler`, `PlayDictationStartAndMute`,
+  `UnmuteAndPlayDictationStop` (con `WaitForCodec` y `ProceedWithSound`),
+  `MuteAllAppSessions`, `UnmuteAllAppSessions` e `IsMuteAudioEnabled`, y las cadenas
+  `"Playing dictation start sound and silencing media"`, `"Waiting for codec to
+  stabilize"` y `"Failed to read prefs when checking if mute audio is enabled"`.
+  **(inferido de los nombres de símbolo)**: al recibir `DictationStart`, el helper de
+  Windows emite `PlayDictationStartSound` y silencia las sesiones de audio de otras
+  apps si la preferencia `shouldMuteAudio` está activa (por defecto `c.H8`, es decir,
+  activa en Windows). Al recibir `DictationStop` (que la app también envía al
+  descartar el dictado), espera a que el códec Bluetooth se estabilice, restaura el
+  audio y emite `PlayDictationStopSound`. No se dispara al pulsar el atajo, sino con
+  `DictationStart`/`DictationStop`.
+- Handlers con nombre para 37 de los 53 tipos enviados (lista en la columna «Win» de
+  §2). Sin handler con nombre: BLE, paneles web flotantes, Focus Mode,
+  `SetAccessibilityGuidance`, `GetSystemSettingsWindowBounds`, `SetAccessibilityTreeCapture`,
+  `SetInputEventCapture`, `GetSlackHuddleState`, estado y permiso de audio del sistema,
+  `DisableGranolaVoiceTyping`, `SetMicrophoneHoldersMonitor` y `SetTabStripMonitor`.
+  Las dos últimas tienen tipos de payload en el modelo, así que quizá las atiende otra
+  ruta (inferido). El resto **se trata como funcionalidad solo de macOS (inferido)** y
+  no cuenta como hueco frente a Windows.
+
+---
+
+## 2. Peticiones app → helper (53)
+
+Leyenda de estados: **impl** = implementado; **stub** = responde datos fijos,
+«unsupported» o un `ACK` sin hacer el trabajo (si la app esperaba un tipo concreto,
+acaba usando su default); **ausente** = sin handler (A responde `HelperAPIError`, y
+la app usa el default o registra el fallo).
+
+- **A**: `runtime/platform.cjs`; las peticiones se despachan en el `switch` de
+  `handle()`. Los tipos no listados caen en `default` y lanzan un error; el listener
+  `wispr-linux-helper-created` lo convierte en
+  `HelperAPIError{type:"SOME_ERROR_TYPES"}`. Esa respuesta es válida y la app falla
+  rápido.
+- **B**: `src/main.rs`, con `handle_request` en :134–293. Los tipos no listados caen
+  en `other => ACK` (:289–292).
+- **kukapu histórico** = B @ `fa93fcf31d9ee7a9591a8dce1852f815d1b0dec5` (`scripts/build-helper.sh:5`) más
+  `terminal-paste.patch`, que en `PasteText` usa Ctrl+Shift+V en terminales bajo
+  Hyprland, y `uinput.rs`, que ya no restaura los modificadores físicos.
+
+| Tipo | Dónde lo envía la app (ancla) → funcionalidad | Respuesta esperada → default si falta / timeout | ¿Linux? | Win | A | B (= kukapu histórico salvo nota) |
+|---|---|---|---|---|---|---|
+| IsReady | `checkIfHelperServiceIsReady` en el arranque (1 s y luego 10 s); keepalive cada 2 s de silencio | `ACK` (+`HelperLaunchTiming`, `TapState` opcionales) → `{ready:false}`; sin respuestas durante 15 s, relanzamiento | sí | sí | impl: `handle()`, caso `IsReady` | impl :147 |
+| UpdateShortcuts | 7 sitios: cambios de atajos, arranque (`sendHelperRequest)("UpdateShortcuts")`) | fire-and-forget | sí | sí | impl: `configureShortcuts()` registra atajos portal/Hyprland/X11 | stub (ACK; B captura todas las teclas por evdev/XInput2 y no lo necesita) |
+| UpdateFeatureFlags | `updateHelperFeatureFlags` (arranque y cambio de flags) | fire-and-forget | sí | sí | stub: caso `UpdateFeatureFlags` | stub |
+| StartAccessibilityServices | arranque y login (`ei.RA.helper.ready?((0,bi.sendHelperRequest)("StartAccessibilityServices")`) | fire-and-forget | sí | sí | stub: caso `StartAccessibilityServices` | stub :238 |
+| StartAllIntervals / StopAllIntervals | `startHelperIntervalsRequest` / `stopHelperIntervalsRequest` (estado activo o suspendido del sistema) | `ACK` → `false`; 10 s | sí | sí | stub: casos `StartAllIntervals` y `StopAllIntervals` | stub (ACK) |
+| HelperAppShutdown | `sendHelperShutdownRequest` (salida) | `ACK` | sí | sí | impl: caso `HelperAppShutdown` | impl :279 |
+| CheckStaleKeys | servicio de teclado: limpieza de teclas «pegadas» (`CheckStaleKeys:{payload:{keycodes:e}}},500)`) | `StaleKeysResponse`; 500 ms; si falla, se conservan las teclas | sí | sí | impl: caso `CheckStaleKeys` (set `pressed`) | impl :260 (EVIOCGKEY/QueryKeymap) |
+| DictationStart | inicio de dictado (`sendHelperRequest)("DictationStart",{includeOffscreen`) | fire-and-forget. **En Windows dispara el sonido de inicio, el silencio de medios, TextBoxInfo y AppContext (inferido)** | sí | sí | impl parcial: caso `DictationStart` emite `AppInfoUpdate` y el sonido si está habilitado | stub (ACK) |
+| RecordingStarted | renderer confirma que el micro está activo (`sendHelperRequest)("RecordingStarted")`) | fire-and-forget | sí | sí | stub: caso `RecordingStarted` | stub |
+| DictationStop | fin (`Ue(I._W.Stopping)…sendHelperRequest)("DictationStop")`) y descarte (`currentTranscriptionTask.abort()),(0,G.sendHelperRequest)("DictationStop")`) | fire-and-forget. **En Windows: restaurar audio y sonido de fin (inferido)** | sí | sí | impl parcial: caso `DictationStop` emite el sonido si está habilitado; no silencia medios | stub |
+| PasteText | `pasteTextAndRelaunchHelperIfNeeded` (12 sitios: dictado, Polish, extensiones) | cualquier respuesta; con `propagateError`, un fallo solo se registra en el log. **La app espera además un evento `PasteOutcome`** (§3) | sí | sí | impl: caso `PasteText`; `paste()` emite `PasteOutcome` | impl :161, **sin `PasteOutcome`**. kukapu histórico: Ctrl+Shift+V en terminales Hyprland |
+| CancelPaste | cancelar el pegado con renderizado diferido del portapapeles (`[CancelPaste] Sending CancelPaste`) | fire-and-forget | sí | sí | stub: caso `CancelPaste` (A no usa renderizado diferido) | stub |
+| SimulateKeyPress | 13 sitios: Enter tras pegar («press enter», stacked messages, anillo BLE, EnterRebind), ↑/← para mover el cursor tras pegar, Backspace (Polish en Slack), Ctrl+Z, Ctrl+A y Ctrl+Shift+Home (Polish), y reenvío desde el renderer | fire-and-forget | sí | sí | impl: caso `SimulateKeyPress` (`simulateKey()`, wtype/X11) | impl :172 (uinput/XTEST) |
+| GetActiveAppInfo | 12 sitios: lista de bloqueo al iniciar y al pegar (`Deny-list start gate`, `Deny-list paste gate`), snooze de la burbuja, reuniones | `ActiveAppInfo` → `{appName:"unknown",bundleId:"",url:""}`; **300 ms** | sí | sí | impl: caso `GetActiveAppInfo` (`activeApp()` Hyprland/X11; `url:""`) | impl :189 (X11 `_NET_*`, KWin, extensión GNOME o AT-SPI; `url:""`) |
+| GetAppInfo | extensiones `getAppInfo`, post-onboarding (`(0,G.getAppInfo)().then(e=>{const t=e.bundleId`) | `AppInfo` → todo `"unknown"` | sí | sí | impl: caso `GetAppInfo` | impl :193 |
+| GetTextBoxInfo | extensiones `pasteText` (**si `couldNotGetTextBoxInfo\|\|!isEditable`, no se pega y se muestra la notificación de «void dictation»**), extensiones `getTextBoxInfo`, Polish (texto corto, editable) | `TextBoxInfo` → `{couldNotGetTextBoxInfo:true,isEditable:false,…""}` | sí | sí | stub: caso `GetTextBoxInfo` (`couldNotGetTextBoxInfo`) | stub (ACK → default) |
+| GetSelectedTextViaCopy | Polish/comandos sobre la selección (`getSelectedTextViaCopy)(l.Zd.Slack)`) y búsqueda por voz con la selección (`No selected text, trying to get it via copy`) | `SelectedTextViaCopy` → selección vacía | sí | sí | **ausente** | impl :217 (AT-SPI `atspi_sel.rs`, si no copy-probe; ignora `copyMode`) |
+| SetFocusChangeDetectorState | sólo cuando una extensión se suscribe a cambios de campo (`subscribeTextBoxChange`) | fire-and-forget | sí (sólo con extensiones) | sí | ausente | impl :244 (activa la emisión de `AppInfoUpdate`) |
+| GetDeviceInfo | analítica (fabricante y modelo) tras cada (re)lanzamiento del helper | `DeviceInfo` → `{status:"pending"}`; hasta 6 sondeos y luego `error` | sí | sí | impl: caso `GetDeviceInfo` (`status:"partial"`) | stub (ACK → 6 sondeos → error) |
+| GetHardwareInfo | promo de ratón (`connectedMice`), log de dispositivos de audio; clamshell sólo en macOS | `HardwareInfo` → `{isClamshellMode:false,hasAppleFnKey:true}` | sí | sí | stub: caso `GetHardwareInfo` | stub (ACK → default `hasAppleFnKey:true`, que sólo se lee en macOS) |
+| GetMicrophoneHolders | telemetría ante `NotReadableError` del micrófono (todas las plataformas); detección de reuniones (sólo darwin/win32) | `MicrophoneHolders` → `{holders:[],deviceInUse:false,detectionMethod:"unsupported"}` | parcial (sólo telemetría) | sí | stub: caso `GetMicrophoneHolders` | stub (ACK → default) |
+| SetMicrophoneHoldersMonitor | detección automática de reuniones (`"darwin"!==process.platform&&"win32"!==process.platform\|\|null===u`) | `MicrophoneHoldersMonitorStatus` → `{subscribed:false,supported:false}` | no | ¿? | stub: caso `SetMicrophoneHoldersMonitor` | stub |
+| GetMicrophonePrivacyStatus | sólo Windows (`lr.H8&&(0,bi.getMicrophonePrivacyStatus)`) | default «habilitado» | no | sí | impl: caso `GetMicrophonePrivacyStatus` | stub |
+| GetAccessibilityStatus | sólo macOS (`"darwin"===e&&!await…getAccessibilityStatus`, `m.tD?await…`) | default `false` | no | sí | impl: caso `GetAccessibilityStatus` | impl :230 (`true`) |
+| RequestAccessibilityPermission | flujo de permisos (rama `m.tD`) y acción de notificación `EnableAccessibility` | fire-and-forget | raro | sí | impl: caso `RequestAccessibilityPermission` (vuelve a registrar atajos) | stub :238 |
+| GetSystemAudioStatus / RequestSystemAudioPermission | permisos de audio del sistema, sólo `process_tap` (macOS ≥ 14) | default `{authorized:false}` | no | no | stub: caso `GetSystemAudioStatus` / ausente: `RequestSystemAudioPermission` | stub / stub |
+| GetRunningApps | reuniones (`focusOrOpenConference`, SplitScreen) y renderer (`w.tD?…getRunningApps()`) | `RunningApps.apps` → `[]` | no (puertas darwin/win32) | sí | ausente | impl :201 |
+| ActivateRunningApp | reuniones: traer la app de la reunión al frente | `ACK` → `false` | no (inferido) | sí | ausente | stub (**el ACK se lee como éxito**) |
+| PositionBrowserWindow | grabadora de reuniones en pantalla dividida | `BrowserWindowPositioned` → `{browserAnchored:false,retryable:true}` | no (inferido) | sí | ausente | stub |
+| GetMeetingTabScan / SetTabStripMonitor / BrowserLeaveProof | detección de reuniones en pestañas del navegador | defaults «unsupported»; 1 s / 3 s / 400 ms | no (puertas darwin/win32) | sí / ¿? / sí | ausente | stub |
+| GetConferenceEndState (incluye `controlConferenceWindowMonitor`) | detección del fin de una reunión | `ConferenceEndState` → `unsupported`; 1,5 s | no (mayoría de puertas darwin/win32) | sí | ausente | stub |
+| GetNativeCallSnapshot / SetNativeDropWitness | llamadas nativas (Zoom/Teams) | defaults «unsupported» | no | sí | ausente | stub |
+| StartSpeakerPolling / StopSpeakerPolling | nombres de los hablantes en una reunión | fire-and-forget | no (puertas darwin/win32) | sí | ausente | stub |
+| PostConsentChatMessage / CancelConsentChatMessage | publicar el aviso de consentimiento en el chat de la reunión | fire-and-forget | no (inferido) | sí | ausente | stub |
+| GetSlackHuddleState | huddles de Slack (`if("darwin"!==process.platform)return e`) | — | no | no | ausente | stub |
+| SetAccessibilityGuidance / GetSystemSettingsWindowBounds | guía de permisos de accesibilidad en macOS (inferido) | `ACK`→`false` / `null` | no (inferido) | no | ausente | stub |
+| SetAccessibilityTreeCapture / SetInputEventCapture | extensiones (`if("darwin"!==process.platform)return`) | fire-and-forget | no | no | ausente | stub |
+| Show/HideFloatingWebPanel, EvaluateFloatingWebPanelJS | «dynamic island» de las extensiones | fire-and-forget | sí, si hay extensiones (sin puerta visible) | no (solo macOS, inferido) | ausente | stub |
+| SetFocusMode | atajo `ToggleFocusMode` y preferencias (`focusModeEnabled`) | fire-and-forget | sí (sin puerta visible) | no (solo macOS, inferido) | ausente | stub |
+| BleStartPairing / BleSetPairedDevice | anillo BLE (flag `ble-mic-ring`) | `ACK` → `false`; 35 s / 3 s | sí, si hay flag | no | ausente | stub (**el ACK se lee como «emparejado iniciado»**) |
+| DisableGranolaVoiceTyping | conflicto con la tecla Fn de Granola (`xs.tD?await…`) | — | no | no | ausente | stub |
+
+Fuera del inventario de 53 peticiones de la app, `handle()` todavía tiene el caso
+`GetTapState`, que no existe en el esquema, y un ACK para `AudioCodecChanged`, que es
+un tipo helper→app. A no implementa `StoreFocusedAppAndElement` ni
+`FocusStoredAppAndElement`; la app 1.6.1264 nunca envía esas peticiones.
+
+### 2.1 Recuento app→helper (53 tipos)
+
+| Helper | impl | stub | ausente |
+|---|---|---|---|
+| A | 14 (incluye dos parciales) | 11 | 28 |
+| B | 11 | 42 (todo `ACK`) | 0 |
+| kukapu histórico (B parcheado) | 11 | 42 | 0 |
+| Windows (referencia, handler con nombre) | 37 | — | 16 sin handler con nombre (en su mayoría solo macOS, inferido) |
+
+- **A impl**: IsReady, UpdateShortcuts, CheckStaleKeys, DictationStart (parcial),
+  DictationStop (parcial: sonido), PasteText, SimulateKeyPress, GetActiveAppInfo,
+  GetAppInfo, GetDeviceInfo, GetMicrophonePrivacyStatus, GetAccessibilityStatus,
+  RequestAccessibilityPermission y HelperAppShutdown.
+- **A stub**: UpdateFeatureFlags, StartAccessibilityServices, StartAllIntervals,
+  StopAllIntervals, RecordingStarted, CancelPaste, GetTextBoxInfo, GetHardwareInfo,
+  GetMicrophoneHolders, SetMicrophoneHoldersMonitor y GetSystemAudioStatus.
+- **B impl**: IsReady, PasteText, SimulateKeyPress, GetActiveAppInfo, GetAppInfo,
+  GetRunningApps, GetSelectedTextViaCopy, GetAccessibilityStatus,
+  SetFocusChangeDetectorState, CheckStaleKeys y HelperAppShutdown.
+
+### 2.2 Relevancia real en Linux sin parchear
+
+De los 53 tipos, los que el bundle sin parchear puede enviar en Linux son unos 29:
+las filas con «¿Linux?» = sí, parcial o raro. Varios dependen de extensiones, flags o
+errores del micrófono. Los demás quedan bloqueados por las puertas `darwin`/`win32`
+(en parte inferido). Por eso que A responda con error a 28 tipos apenas se nota en
+el uso real: las excepciones visibles son `GetSelectedTextViaCopy`, `SetFocusMode`,
+los paneles flotantes de las extensiones y el BLE (estos tres últimos son solo de
+macOS también en Windows).
+
+### 2.3 Validación de formas contra el esquema (`schema_validate.py`)
+
+Se validaron todas las respuestas y eventos que emiten A y B:
+
+- **A**: todos válidos, `HelperAPIError{type:"SOME_ERROR_TYPES"}` y los eventos de
+  sonido con cuerpo booleano `true` incluidos. El objeto `{payload:true}` no es válido
+  para esos eventos.
+- **B**: todos válidos **excepto `HelperAPIError`**. `proto.rs:152–157` emite
+  `"type": ""`, que no pertenece al enum `HelperAPIErrorType`, y la app descarta el
+  mensaje. Consecuencia: cuando B falla un `PasteText`, un `SimulateKeyPress` o un
+  `GetActiveAppInfo`, la petición no falla rápido, sino que agota su timeout (3 s,
+  o 300 ms en el caso de `GetActiveAppInfo`).
+- Los `KeypressEvent` de B incluyen `inputType:"keyboard"`, que es válido (campo
+  opcional).
+
+---
+
+## 3. Mensajes helper → app (mapa de handlers, 48)
+
+Todos los handlers responden `{uuid,ACK:true}` salvo `GetDictatedTextPosition`, que
+devuelve `DictatedTextPosition{beforeText,afterText}`. «Win» indica si el helper de
+Windows tiene un `Send<Tipo>Request` explícito (**sí**), sólo el tipo en su modelo
+(**modelo**) o nada (**no**).
+
+| # | Tipo | Qué hace la app (comportamiento visible) | Win | A | B | kukapu histórico |
+|---|---|---|---|---|---|---|
+| 1 | TextBoxInfo | Fija `textboxContents` del dictado en curso: before, after, selected, contents y editable. **Se envía al ASR como `before_text`/`after_text`/`selected_text`**; también decide los espacios en los bordes, la firma de email y la corrección de la afinidad del caret, y se retransmite a las extensiones | sí | ausente | ausente | ausente |
+| 2 | KeypressEvent | Alimenta el servicio de teclado: PTT, manos libres, todos los atajos y el grabador de atajos | sí | impl: `emitKeys()` para atajos registrados y listener `before-input-event` de `install()` durante grabación/tecla pulsada | impl `capture/mod.rs:82–95` (todas las teclas por evdev/XInput2) | = B |
+| 3 | AppInfoUpdate | App, bundle y URL en primer plano. **Es la única fuente de `appName`/`appBundleID` del dictado** (`M.appName=""` en el reset); determina `appType` (estilo por tipo de app, formato Email/Slack, contexto IDE) y lo propaga al hub, al status y a gRPC `updateAppInfo` | sí | impl: `handle()`, caso `DictationStart` (sin URL) | impl condicionado: `atspi_app.rs:115`, `kwin.rs:96`, `gnome.rs:103`, **sólo tras `SetFocusChangeDetectorState{active:true}`** (estado inicial `false`: `atspi_app.rs:170`, `kwin.rs:238`, `gnome.rs:173`) | = B |
+| 4 | PlayDictationStartSound | El hub reproduce el sonido de inicio si `enableSounds` | sí | impl: `playSound()` desde el caso `DictationStart`, cuerpo `true` sólo si `prefs.user.enableSounds !== false` | ausente | emulado en el main de kukapu en 1.6.957 (`linux-runtime-fixes.sh:156–175`); **no aplica a 1.6.1264** |
+| 5 | PlayDictationStopSound | Ídem, sonido de fin | sí | impl: `playSound()` desde el caso `DictationStop`, cuerpo `true` sólo si `prefs.user.enableSounds !== false` | ausente | ídem (`linux-runtime-fixes.sh:192–212`) |
+| 6 | UpdateEditedText | Ediciones del usuario tras pegar: métricas y **aprendizaje automático de palabras del diccionario** (`shouldAutoLearnWords`) | sí | ausente | ausente | ausente |
+| 7 | DictatedTextVerification | Verificación de la inserción (telemetría) | sí | ausente | ausente | ausente |
+| 8 | DockInfoUpdate | Visibilidad del Dock → recolocación (macOS) | modelo | ausente | ausente | ausente |
+| 9 | HardwareInfoUpdate | Clamshell y ratones conectados (promo de ratón, avisos de AirPods) | sí | ausente | ausente | ausente |
+| 10 | IsMediaPlayingUpdate | `media:isPlaying` → `isMediaPausable` en el hub: pausar o silenciar la música al dictar (inferido) | sí | ausente | ausente | ausente |
+| 11 | SuggestSelectTextbox | Si no hubo `PasteOutcome` correcto, muestra la notificación de pegado fallido con el texto | modelo | ausente | ausente | ausente |
+| 12 | AudioCodecChanged | Notificación «SuggestWiredMic» (auricular BT en HFP) | sí | ausente | ausente | ausente |
+| 13 | AppContextUpdate | `nearestTexts`, `conversationId` y `elementDescription`: contexto AX para el ASR | sí | ausente | ausente | ausente |
+| 14 | AppContextHTML | HTML AX del contexto | no | ausente | ausente | ausente |
+| 15 | CursorContextUpdate | Nombres de archivo y textarea de Cursor/VS Code → vocabulario de código | sí | ausente | ausente | ausente |
+| 16 | GetDictatedTextPosition | El helper pregunta y la app calcula before/after del texto dictado | sí | ausente | ausente | ausente |
+| 17 | PasteOutcome | **Al tener éxito ejecuta `K.X3`**, que mueve el cursor y pulsa Enter tras pegar (comando «press enter»). Al fallar, muestra la notificación de pegado fallido. Además: el resultado de Polish (sin `PasteOutcome`, Polish acaba en «Textbox is not editable»), la finalización del onboarding y las métricas | sí | impl: `paste()` emite el resultado de éxito o error | **ausente** | ausente |
+| 18 | ConsentChatMessageOutcome | Resultado del aviso de consentimiento en reuniones | sí | ausente | ausente | ausente |
+| 19 | PasteBlocked | Notificación «PasteBlocked» | sí | ausente | ausente | ausente |
+| 20 | PasteAnalytics | Telemetría del portapapeles | sí | ausente | ausente | ausente |
+| 21 | TrackAnalyticsEvent | Telemetría y errores del helper | modelo | ausente | ausente | ausente |
+| 22 | AudioInterruptionEvent | Hub `handleNativeAudioInterruption` (recuperar el micro al perder el dispositivo) | modelo | ausente | ausente | ausente |
+| 23 | FocusModeBlocked | Notificación «You’re in a Flow state — Blocking X» | modelo | ausente | ausente | ausente |
+| 24–27 | BLEAudioData, BLEControl, BLEConnectionState, BlePairResult | Anillo BLE: audio, control, conexión y emparejado | no / modelo | ausente | ausente | ausente |
+| 28 | ClipboardChanged | FlowFetch registra las URL copiadas (flag `flow-fetch`) | modelo | ausente | ausente | ausente |
+| 29–30 | MeetingSpeakerChange, MeetingSpeakerSourceReport | Hablantes en la reunión (notetaker) | sí | ausente | ausente | ausente |
+| 31 | AccessibilityWalkTelemetry | Métricas de recorridos AX | modelo | ausente | ausente | ausente |
+| 32–35 | GoogleMeetAudioDeviceChanged, GoogleMeetMicrophoneMuteChanged, ZoomMeetingAudioChanged, TeamsMeetingAudioChanged | Estado del micro y de los dispositivos en la reunión | modelo/sí | ausente | ausente | ausente |
+| 36 | MeetingWindowBindReport | Vínculo con la ventana de la reunión | sí | ausente | ausente | ausente |
+| 37 | FloatingWebPanelEvent | Mensajes de «store» de la dynamic island de las extensiones | modelo | ausente | ausente | ausente |
+| 38 | TapRecoveryEvent | Watchdog del hook de teclado; expulsa las teclas obsoletas | modelo | ausente | ausente | ausente |
+| 39 | SecureInputStatus | Secure input de macOS | modelo | ausente | ausente | ausente |
+| 40 | MicrophoneHoldersChanged | Detección de reuniones por el uso del micro | sí | ausente | ausente | ausente |
+| 41–42 | AccessibilityTreeHTML, InputEvent | Árbol AX y eventos de entrada para las extensiones (macOS) | no / modelo | ausente | ausente | ausente |
+| 43 | TabStripRowChanged | Pestañas del navegador (reuniones) | sí | ausente | ausente | ausente |
+| 44–46 | NativeCallSnapshotCompleted, NativeDropWitnessReport, HolderClickObserved | Llamadas nativas (reuniones) | sí/modelo/sí | ausente | ausente | ausente |
+| 47–48 | FnFallbackEvent, FnListenerReport | Tecla Fn de Apple (macOS) | modelo | ausente | ausente | ausente |
+
+### 3.1 Recuento helper→app (48 tipos)
+
+| Helper | impl | emulado en el main | ausente |
+|---|---|---|---|
+| A | 5 (KeypressEvent, AppInfoUpdate al recibir DictationStart, PasteOutcome y los dos sonidos cuando están habilitados) | 0 | 43 |
+| B | 2 (KeypressEvent, AppInfoUpdate condicionado) | 0 | 46 |
+| kukapu histórico | 2 (de B) | 2 sonidos en 1.6.957; **0 en 1.6.1264** | 46 |
+| Windows (referencia) | 26 con emisor explícito | — | — |
+
+Los dos eventos emulados por el main de kukapu no los enviaba el helper B. En una
+ejecución en vivo de A con sonidos habilitados, la app registró `Received request to
+play dictation start sound`; el puente registró `PlayDictationStartSound handled` y
+ `PlayDictationStopSound handled`, sin errores de esquema.
+
+---
+
+## 4. Huecos visibles para el usuario de Linux (por prioridad)
+
+Esfuerzo: S ≤ 1 día, M de unos días, L ≥ 1 semana. Las funciones de macOS (BLE, Focus
+Mode, tecla Fn, paneles flotantes, Secure Input, Dock, captura AX para las
+extensiones, Granola y Slack huddle) **no** están en la lista: el helper de Windows
+tampoco las implementa (inferido, §1.5).
+
+### 4.1 Lista priorizada
+
+1. **Sonidos de inicio y fin de dictado (resuelto en A; ausente en B).** Kukapu
+   emulaba los sonidos en el main sólo para 1.6.957.
+   - *Estado*: A emite `PlayDictationStartSound` al manejar `DictationStart` y
+     `PlayDictationStopSound` al manejar `DictationStop`, si
+     `prefs.user.enableSounds !== false`. El cuerpo de cada evento es el booleano
+     `true`, como exige el esquema; la forma `{payload:true}` se rechaza. La app
+     reproduce ambos sonidos sin necesitar un parche de bundle.
+   - *Subhueco abierto*: A todavía no silencia las otras sesiones de audio al iniciar
+     el dictado. Ese comportamiento del helper de Windows se infiere de sus símbolos
+     y logs (§1.5); sigue pendiente junto con el punto 7 de §4.1.
+   - *Riesgo*: `DictationStop` también se envía al descartar, por lo que el sonido de
+     fin se reproduce al cancelar si los sonidos están habilitados; Windows se
+     comporta igual (inferido).
+
+2. **Contexto del campo de texto** (`TextBoxInfo` push y `GetTextBoxInfo`). A stub,
+   B y kukapu histórico default.
+   - *Qué se pierde*: el ASR no recibe el texto anterior, posterior ni seleccionado,
+     lo que empeora la capitalización y los espacios a mitad de frase, el formato de
+     email y la firma. Polish con texto corto no detecta campos editables. Las
+     extensiones que piden `pasteText` **nunca pegan**: siempre muestran la
+     notificación de «void dictation».
+   - *Mecanismo*: AT-SPI2 sobre D-Bus. Buscar el objeto con `State::Focused` y
+     `Editable`, y leer con el interfaz `Text` `GetCaretOffset`, `GetText(0,caret)`,
+     `GetText(caret,-1)` y `GetSelection`. B ya tiene el recorrido acotado en
+     `backend/atspi_sel.rs`. Emitir `TextBoxInfo` al recibir `DictationStart`, como
+     Windows, y responder a `GetTextBoxInfo`. Activar `org.a11y.Status.IsEnabled` para
+     que Chromium, Electron y Firefox expongan el árbol.
+   - *Esfuerzo*: M. *Riesgo*: medio. La cobertura es desigual (terminales, algunas
+     apps Qt y Electron), hay que acotar la latencia, excluir los campos `PASSWORD_TEXT`
+     y respetar `useAxContext`. Es texto que se envía a la nube, igual que en Windows.
+
+3. **`PasteOutcome` y el error mal formado en B.** Afecta a B y kukapu; A está
+   cubierto.
+   - *Qué se pierde*: el comando de voz «press enter» y el movimiento del cursor tras
+     pegar (dependen de `PasteOutcome.success`); la notificación de pegado fallido con
+     el texto en el portapapeles; Polish da por fallido un pegado correcto («Textbox is
+     not editable»). Además, los errores de B (`type:""`) se descartan y las
+     peticiones esperan hasta su timeout.
+   - *Mecanismo*: emitir `PasteOutcome{pasteId,success,timeElapsedMs,reason?}` después
+     de `PasteText` y usar `type:"SOME_ERROR_TYPES"` en `proto::error`.
+   - *Esfuerzo*: S. *Riesgo*: bajo.
+
+4. **Identidad de la app durante el dictado (B) y URL del navegador (A y B).**
+   - *Qué se pierde*: con B, `appName` y `appBundleID` quedan vacíos en cada dictado
+     (`AppInfoUpdate` sólo se emite tras `SetFocusChangeDetectorState`, que la app
+     sólo envía si hay extensiones suscritas). Se pierden el estilo por tipo de app,
+     el formato Email/Slack, el contexto IDE/Slack y la detección de la app de Flow en
+     el onboarding. Sin URL, Gmail en un navegador no cuenta como «Email», y FlowFetch
+     y las listas de bloqueo por URL no funcionan.
+   - *Mecanismo*: B emite `AppInfoUpdate` al recibir `DictationStart` (como A) o en
+     cada cambio de foco por defecto (Windows lo controla con los flags
+     `focus-change-detector-*` de `UpdateFeatureFlags`). Para la URL: el atributo de
+     documento por AT-SPI (`DocURL` en Firefox; atributo `URL` del documento web en
+     Chromium), o como fallback heurístico, el título de la ventana.
+   - *Esfuerzo*: S (app); M (URL). *Riesgo*: bajo (app); medio (URL, por la
+     variabilidad entre navegadores).
+
+5. **Texto seleccionado (A).** `GetSelectedTextViaCopy` está ausente.
+   - *Qué se pierde*: Polish y los comandos sobre la selección, y la búsqueda por voz
+     con la selección, reciben una cadena vacía.
+   - *Mecanismo*: AT-SPI `Text.GetSelection`. Como fallback, copy-probe (en Hyprland,
+     `wtype` Ctrl+C + `wl-paste`, restaurando el portapapeles).
+   - *Esfuerzo*: S–M. *Riesgo*: medio. El copy-probe con Ctrl+C en un terminal envía
+     SIGINT, así que hay que usar Ctrl+Shift+C u omitirlo en terminales; además ensucia
+     el historial del portapapeles.
+
+6. **Captura de teclado incompleta (A) o privilegiada (B).**
+   - *Qué se pierde*: A sólo registra atajos globales compatibles; `configureShortcuts()`
+     no instala como atajos globales las acciones `dismiss`, `paste_event`,
+     `copy_event` y `undo`. El listener `before-input-event` de `install()` sólo
+     reenvía las teclas mientras se graba un atajo o mientras una tecla ya está
+     pulsada. Así, Esc para cancelar el dictado y undo no funcionan fuera de la
+     ventana de Flow (inferido por los nombres de acción), y el grabador de atajos
+     sólo funciona con Flow enfocado. B captura todo, pero
+     necesita leer `/dev/input` (grupo `input` o ACL), un privilegio de nivel
+     keylogger.
+   - *Mecanismo*: en Hyprland, enlazar Esc dinámicamente y sólo durante el dictado
+     (`hyprctl keyword bindn …`, sin consumir la tecla, o un submap); en otros
+     compositores, el portal XDG GlobalShortcuts.
+   - *Esfuerzo*: M. *Riesgo*: medio (conflictos con el Esc de las aplicaciones y
+     limpieza si Flow muere).
+
+7. **Silenciar o pausar la música al dictar** (`IsMediaPlayingUpdate` y el silencio
+   que se infiere del helper en Windows).
+   - *Qué se pierde*: la música sigue sonando y entra en la grabación, aunque las
+     preferencias «Mute/Pause music» estén activas.
+   - *Mecanismo*: MPRIS por D-Bus (`playerctl`) para pausar y reanudar y emitir
+     `IsMediaPlayingUpdate`; PipeWire (`pactl set-sink-input-mute` o `wpctl`) para
+     silenciar los streams ajenos a Flow, restaurando al recibir `DictationStop`.
+   - *Esfuerzo*: M. *Riesgo*: medio (restaurar el estado tras un crash y no tocar
+     streams de comunicaciones).
+
+8. **Aprendizaje de palabras por ediciones** (`UpdateEditedText`) y verificación de
+   la inserción.
+   - *Qué se pierde*: el diccionario no aprende de las correcciones del usuario.
+   - *Mecanismo*: tras pegar, observar el campo con los eventos
+     `object:text-changed` de AT-SPI durante un tiempo acotado. Depende del punto 2.
+   - *Esfuerzo*: M–L. *Riesgo*: medio-alto (privacidad y coste de CPU).
+
+9. **Notetaker y reuniones**: audio del sistema y detección automática.
+   - *Qué se pierde*: en Linux la grabadora de reuniones no captura el audio del
+     sistema: `setDisplayMediaRequestHandler` responde `t({})` fuera de win32 y
+     darwin. La detección automática por micrófono, los hablantes y el aviso de
+     consentimiento están bloqueados por las puertas darwin/win32 del main.
+   - *Mecanismo*: parchear el handler de display media para capturar en loopback (la
+     fuente monitor de PipeWire; hay que verificar el soporte de Chromium en Linux).
+     Para quién usa el micro: `pw-dump`/`pactl list source-outputs`
+     (`application.process.binary`). Ambas cosas exigen parches del bundle además del
+     helper.
+   - *Esfuerzo*: L. *Riesgo*: alto (parches frágiles entre versiones y superficie
+     grande).
+
+10. **Avisos de audio** (`AudioCodecChanged`, `AudioInterruptionEvent`).
+    - *Qué se pierde*: la sugerencia de usar un micro con cable con auriculares BT en
+      HFP y la recuperación nativa al desconectarse el dispositivo (el renderer tiene
+      sus propios eventos `devicechange`).
+    - *Mecanismo*: eventos de PipeWire o WirePlumber (`pactl subscribe`, perfiles BlueZ).
+    - *Esfuerzo*: M. *Riesgo*: bajo. *Valor*: bajo.
+
+11. **FlowFetch** (`ClipboardChanged`).
+    - *Qué se pierde*: el registro de las URL copiadas; además depende de un flag.
+    - *Mecanismo*: `wl-paste --watch` o XFixes `SelectionNotify`.
+    - *Esfuerzo*: S. *Riesgo*: privacidad (monitorizar el portapapeles).
+
+12. **Diagnóstico y analítica** (`GetDeviceInfo` en B, `PasteAnalytics`,
+    `PasteBlocked`, `TrackAnalyticsEvent`, `HardwareInfoUpdate`).
+    - *Qué se pierde*: sólo telemetría y la promo de ratón. B provoca 6 sondeos
+      inútiles de `GetDeviceInfo` en cada arranque.
+    - *Esfuerzo*: S. *Riesgo*: bajo.
+
+### 4.2 Tecla Fn
+
+En Linux, la tecla Fn casi nunca llega al sistema operativo, porque la gestiona el
+firmware del teclado, y no puede implementarse de forma general. `configureShortcuts()`
+sustituye los atajos por defecto que usan Fn (`"-1"`) por Ctrl+Alt+…. B no lo hace
+(inferido): con B, un atajo PTT por defecto que use Fn no se dispara y el usuario
+tiene que reasignarlo.
+
+### 4.3 Estado de los parches de kukapu en 1.6.1264
+
+Los puntos de esta sección describen la implementación histórica de kukapu
+@ `3feadbdeea975cfd232d03212f9c0d709e51998f` y el port fijado en §1.1. Este fork ya
+no usa esos parches ni B: instala A y adapta su bundle con `scripts/patch-bundle.py`.
+
+- `linux-runtime-fixes.sh` detecta la variante del bundle con tres anclas de inicio
+  (`:53–76`). Ninguna existe en 1.6.1264: hay 0 coincidencias. El ancla equivalente
+  es ahora `(0,se.ui)(!0)})(e),e===I.SB.BLE&&Ue(I._W.Listening),` y la de stop,
+  `Ue(I._W.Stopping);`. El script aborta con «cannot determine bundle flavour», de
+  modo que en 1.6.1264 **el script no aplica emulación de sonidos ni los ajustes de la ventana Status**
+  hasta portarlo.
+- El ancla de `helper-env-fallback.sh` (`sentryDSN:<m>.kL,environment:…`) aparece una
+  vez en 1.6.1264. El literal que usa `helper-resolver-fallback.sh` («Helper service
+  script path not found») también existe; no se verificó la regex completa.
+- En este fork, A ya emite los dos eventos de sonido desde los casos
+  `DictationStart` y `DictationStop` de `handle()`; la antigua recomendación de
+  parchear el main para emularlos queda obsoleta. Sigue abierto el silencio de otras
+  sesiones de audio que se infiere del helper de Windows (los puntos 1 y 7 de §4.1).
