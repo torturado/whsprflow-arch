@@ -55,9 +55,16 @@ def sha256(path):
 def expected_pkgbuild(text):
     values = pins()
     current = re.search(r"^pkgver=(\S+)$", text, re.M).group(1)
+    release = int(re.search(r"^pkgrel=(\d+)$", text, re.M).group(1))
+    pinned_nupkg = re.search(r"^sha256sums=\(\n  '([^']*)'", text, re.M).group(1)
     text = re.sub(r"^pkgver=\S+$", f"pkgver={values['WISPR_VERSION']}", text, flags=re.M)
+    # A new Wispr version restarts pkgrel; the same version republished by
+    # Wispr with different bytes is a new package release.
     if current != values["WISPR_VERSION"]:
-        text = re.sub(r"^pkgrel=\S+$", "pkgrel=1", text, flags=re.M)
+        release = 1
+    elif pinned_nupkg != values["WISPR_NUPKG_SHA256"]:
+        release += 1
+    text = re.sub(r"^pkgrel=\S+$", f"pkgrel={release}", text, flags=re.M)
     text = re.sub(
         r"^_electron_version=\S+$", f"_electron_version={values['ELECTRON_VERSION']}", text, flags=re.M
     )

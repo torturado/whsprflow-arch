@@ -14,8 +14,18 @@ tmp="$(mktemp -d)"
 xvfb_pid=''
 app_pid=''
 
+# The app runs in its own session, so its whole process group (Electron, the
+# helper and the private bus) is stopped together.
 cleanup() {
-	[[ -n $app_pid ]] && kill "$app_pid" 2>/dev/null
+	set +e
+	if [[ -n $app_pid ]]; then
+		kill -- "-$app_pid" 2>/dev/null
+		for _ in {1..50}; do
+			kill -0 -- "-$app_pid" 2>/dev/null || break
+			sleep 0.1
+		done
+		kill -KILL -- "-$app_pid" 2>/dev/null
+	fi
 	[[ -n $xvfb_pid ]] && kill "$xvfb_pid" 2>/dev/null
 	wait 2>/dev/null
 	rm -rf -- "$tmp"
@@ -62,7 +72,7 @@ app_env=(env -i PATH="$PATH" HOME="$tmp/home" DISPLAY="$display" GIO_USE_VFS=loc
 	XDG_RUNTIME_DIR="$tmp/runtime" WISPR_FLOW_USER_DATA_DIR="$tmp/profile")
 # Unprivileged user namespaces are often unavailable to CI containers, so the
 # Chromium sandbox is disabled for this throwaway profile only.
-"${app_env[@]}" dbus-run-session --config-file="$tmp/bus.conf" -- \
+"${app_env[@]}" setsid dbus-run-session --config-file="$tmp/bus.conf" -- \
 	"$runtime/wispr-flow" --ozone-platform=x11 --no-sandbox \
 	--inspect="127.0.0.1:$port" > "$tmp/app.log" 2>&1 &
 app_pid=$!

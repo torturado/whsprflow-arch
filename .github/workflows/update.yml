@@ -1,21 +1,26 @@
 name: Update Wispr Flow
 
 # Daily: pins the newest Wispr Flow release from Wispr's own feed, then builds
-# and tests the AUR package exactly as CI does. Only when every check passes
-# is the bump committed to main, tagged and published as a release whose
-# assets are the AUR package files. The release never contains Wispr's
-# client: it is downloaded from Wispr's CDN and verified at install time.
-# Pinning, build or test failures open (or update) an issue labelled
-# update-failure and push nothing. A successful run closes any open issue.
+# and tests the AUR package exactly as CI does.
+#
+# The build job runs Wispr's client, which is not trusted code, so it holds a
+# read-only token and no stored credentials, and publishes nothing. It fixes
+# the pins before running anything untrusted and hands only those values on.
+# The publish job runs on main alone: it starts from a fresh checkout of the
+# tested commit, validates the pins, regenerates every file with the
+# repository's own scripts and publishes the commit, tag and release. A
+# publication that failed halfway is completed by the next run.
+#
+# The release never contains Wispr's client: it is downloaded from Wispr's
+# CDN and verified at install time. Any failure opens or updates an issue
+# labelled update-failure; a run on main that finds the pin released closes it.
 
 on:
   schedule:
     - cron: "17 5 * * *"
   workflow_dispatch:
 
-permissions:
-  contents: write
-  issues: write
+permissions: {}
 
 concurrency:
   group: update-wispr-flow
@@ -26,11 +31,17 @@ defaults:
     shell: bash
 
 jobs:
-  update:
+  build:
     runs-on: ubuntu-latest
     container: archlinux:base-devel
+    permissions:
+      contents: read
+    outputs:
+      publish: ${{ steps.resolve.outputs.publish }}
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      pins: ${{ steps.resolve.outputs.pins }}
     env:
-      GH_TOKEN: ${{ github.token }}
       CACHE: /var/cache/whsprflow-arch
     steps:
       - name: Install git, Python and GitHub CLI
@@ -39,19 +50,36 @@ jobs:
       - name: Checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
       - name: Pin the newest Wispr Flow release
         id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           install -d "$CACHE"
-          python3 scripts/update-sources.py "$CACHE" | tee -a "$GITHUB_OUTPUT"
+          python3 scripts/update-sources.py "$CACHE" | tee /tmp/resolve.txt
+          python3 scripts/aur-package.py sync
+          changed="$(sed -n 's/^changed=//p' /tmp/resolve.txt)"
+          version="$(sed -n "s/^WISPR_VERSION='\(.*\)'$/\1/p" sources.env)"
+          tag="v$version-$(sed -n 's/^pkgrel=//p' packaging/aur/PKGBUILD)"
+          publish="$changed"
+          if [[ $changed != true ]] \
+              && ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            printf 'The release %s is missing; it will be published again.\n' "$tag"
+            publish=true
+          fi
+          {
+            printf 'publish=%s\n' "$publish"
+            printf 'version=%s\n' "$version"
+            printf 'tag=%s\n' "$tag"
+            printf 'pins=%s\n' "$(grep -E "^[A-Z0-9_]+='[^']*'$" sources.env | paste -sd ' ')"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Install package and test dependencies
-        if: steps.resolve.outputs.changed == 'true'
+        if: steps.resolve.outputs.publish == 'true'
         run: |
-          python3 scripts/aur-package.py sync
           mapfile -t package_dependencies < <(
             bash -c 'source packaging/aur/PKGBUILD; printf "%s\n" "${depends[@]}" "${makedepends[@]}"'
           )
@@ -62,7 +90,7 @@ jobs:
           runuser -u builder -- sh -c 'cd packaging/aur && makepkg --printsrcinfo > .SRCINFO'
 
       - name: Build, check and start the package
-        if: steps.resolve.outputs.changed == 'true'
+        if: steps.resolve.outputs.publish == 'true'
         run: |
           runuser -u builder -- shellcheck -x install.sh uninstall.sh bin/wispr-flow bin/wispr-flow-configure \
             scripts/assemble-app.sh scripts/ci-build.sh tests/smoke.sh tests/runtime-smoke.sh \
@@ -70,28 +98,71 @@ jobs:
           runuser -u builder -- tests/smoke.sh
           runuser -u builder -- env SRCDEST="$CACHE" scripts/ci-build.sh /tmp/aur-package
 
-      - name: Commit, tag and publish the release
-        if: steps.resolve.outputs.changed == 'true'
+  publish:
+    needs: build
+    if: needs.build.outputs.publish == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PINS: ${{ needs.build.outputs.pins }}
+      TESTED_TAG: ${{ needs.build.outputs.tag }}
+    steps:
+      - name: Install git, Python and GitHub CLI
+        run: pacman -Syu --noconfirm --needed git github-cli python
+
+      - name: Checkout the tested commit
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Apply the tested pins
         run: |
-          version='${{ steps.resolve.outputs.version }}'
-          tag="v$version-$(sed -n 's/^pkgrel=//p' packaging/aur/PKGBUILD)"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # The pins come from the job that ran untrusted code: accept only
+          # the known keys, each once, in their exact formats.
+          declare -A applied=()
+          read -ra pins <<< "$PINS"
+          for pin in "${pins[@]}"; do
+            if [[ $pin =~ ^(WISPR_VERSION|ELECTRON_VERSION)=\'([0-9]+(\.[0-9]+)+)\'$ \
+                || $pin =~ ^(WISPR_NUPKG_SHA1)=\'([0-9a-f]{40})\'$ \
+                || $pin =~ ^(WISPR_NUPKG_SHA256|ELECTRON_SHA256|SQLITE_SHA256)=\'([0-9a-f]{64})\'$ ]] \
+                && [[ -z ${applied[${BASH_REMATCH[1]}]:-} ]]; then
+              applied[${BASH_REMATCH[1]}]=1
+              sed -i "s/^${BASH_REMATCH[1]}='.*'$/${BASH_REMATCH[1]}='${BASH_REMATCH[2]}'/" sources.env
+            else
+              printf '::error::Unexpected pin from the build job: %s\n' "$pin"
+              exit 1
+            fi
+          done
+          ((${#applied[@]} == 6)) || { printf '::error::Expected 6 pins, got %s\n' "${#applied[@]}"; exit 1; }
+          python3 scripts/aur-package.py sync
+          # makepkg refuses root and needs writable build directories even
+          # to print .SRCINFO; the checkout itself stays root-owned.
+          useradd --create-home publisher
+          scratch="$(runuser -u publisher -- mktemp -d)"
+          runuser -u publisher -- env BUILDDIR="$scratch" PKGDEST="$scratch" SRCDEST="$scratch" \
+            sh -c 'cd packaging/aur && makepkg --printsrcinfo' > packaging/aur/.SRCINFO
+          tag="v$(sed -n "s/^WISPR_VERSION='\(.*\)'$/\1/p" sources.env)-$(sed -n 's/^pkgrel=//p' packaging/aur/PKGBUILD)"
+          [[ $tag == "$TESTED_TAG" ]] || { printf '::error::Tag %s differs from the tested %s\n' "$tag" "$TESTED_TAG"; exit 1; }
+
+      - name: Commit, tag and publish the release
+        run: |
+          version="$(sed -n "s/^WISPR_VERSION='\(.*\)'$/\1/p" sources.env)"
+          tag="$TESTED_TAG"
           source sources.env
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add sources.env packaging/aur/PKGBUILD packaging/aur/.SRCINFO
-          git commit -m "Update Wispr Flow to $version" \
-            -m "Pinned from Wispr's release feed and verified by the update workflow."
-          git push origin "HEAD:$GITHUB_REF_NAME"
-          tar -C /tmp -czf "/tmp/whsprflow-arch-aur-${tag#v}.tar.gz" \
-            --exclude=src --exclude=pkg --exclude='*.pkg.tar.*' --exclude='*.nupkg' \
-            --exclude='*.zip' --exclude='*.node' --transform 's|^aur-package|whsprflow-arch|' \
-            aur-package
+          python3 scripts/aur-package.py stage /tmp/whsprflow-arch
+          archive="/tmp/whsprflow-arch-aur-${tag#v}.tar.gz"
+          tar -C /tmp -czf "$archive" whsprflow-arch
           cat > /tmp/release-notes.md <<EOF
           Wispr Flow $version for Arch Linux and Hyprland, with Electron $ELECTRON_VERSION.
 
           Built and tested automatically: the AUR package was built from these
-          files in a clean Arch container, its \`check()\` passed, and the result
-          started headless with every database migration applied.
+          files in a clean Arch container, its \`check()\` and namcap passed, and
+          the result started headless with every database migration applied.
 
           This release does not contain Wispr's proprietary client. Installing
           downloads it from Wispr's CDN and verifies it against:
@@ -105,34 +176,57 @@ jobs:
           Install from a clone with \`./install.sh\`, or build the attached AUR
           package with \`makepkg -si\`.
           EOF
-          gh release create "$tag" --target "$(git rev-parse HEAD)" \
-            --title "Wispr Flow $version" --notes-file /tmp/release-notes.md \
-            "/tmp/whsprflow-arch-aur-${tag#v}.tar.gz" \
-            /tmp/aur-package/PKGBUILD /tmp/aur-package/.SRCINFO
-
-      - name: Open or update the failure issue
-        if: failure()
-        run: |
-          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          body="The Wispr Flow update failed for version ${{ steps.resolve.outputs.version || 'unknown' }}. Build and package checks gate the update commit and release; inspect the run for the failing step.
-
-          Run: $run"
-          gh label create update-failure --color B60205 \
-            --description 'Automatic Wispr Flow update failed' --force
-          issue="$(gh issue list --label update-failure --state open --json number --jq '.[0].number // empty')"
-          if [[ -n $issue ]]; then
-            gh issue comment "$issue" --body "$body"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git diff --quiet; then
+            git add sources.env packaging/aur/PKGBUILD packaging/aur/.SRCINFO
+            git commit -m "Update Wispr Flow to $version" \
+              -m "Pinned from Wispr's release feed and verified by the update workflow."
+            # Not forced: if main moved since the tested commit, this fails.
+            git push origin HEAD:main
+          fi
+          assets=("$archive" /tmp/whsprflow-arch/PKGBUILD /tmp/whsprflow-arch/.SRCINFO)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --clobber
           else
-            gh issue create --label update-failure \
-              --title "Automatic update failing (Wispr Flow ${{ steps.resolve.outputs.version || 'unknown' }})" \
-              --body "$body"
+            gh release create "$tag" --target "$(git rev-parse HEAD)" \
+              --title "Wispr Flow $version" --notes-file /tmp/release-notes.md "${assets[@]}"
           fi
 
-      - name: Close the failure issue
-        if: success()
+  report:
+    needs: [build, publish]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BUILD_RESULT: ${{ needs.build.result }}
+      PUBLISH_RESULT: ${{ needs.publish.result }}
+      VERSION: ${{ needs.build.outputs.version }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open, update or close the failure issue
         run: |
-          issues="$(gh issue list --label update-failure --state open --json number --jq '.[].number')"
-          while IFS= read -r issue; do
-            [[ -n $issue ]] || continue
-            gh issue close "$issue" --comment "The update workflow succeeded in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
-          done <<< "$issues"
+          if [[ $BUILD_RESULT != success || $PUBLISH_RESULT == failure || $PUBLISH_RESULT == cancelled ]]; then
+            body="The Wispr Flow update failed (version ${VERSION:-unknown}, ref $GITHUB_REF_NAME; build: $BUILD_RESULT, publish: $PUBLISH_RESULT). Nothing was published unless every check passed; a partial publication is completed by the next run.
+
+          Run: $RUN_URL"
+            gh label create update-failure --color B60205 \
+              --description 'Automatic Wispr Flow update failed' --force
+            issue="$(gh issue list --label update-failure --state open --json number --jq '.[0].number // empty')"
+            if [[ -n $issue ]]; then
+              gh issue comment "$issue" --body "$body"
+            else
+              gh issue create --label update-failure \
+                --title "Automatic update failing (Wispr Flow ${VERSION:-unknown})" --body "$body"
+            fi
+            exit 1
+          fi
+          # Only a run on main proves that the pinned version is released.
+          [[ $GITHUB_REF == refs/heads/main ]] || exit 0
+          gh issue list --label update-failure --state open --json number --jq '.[].number' \
+            | while IFS= read -r issue; do
+              gh issue close "$issue" --comment "The update workflow succeeded in $RUN_URL."
+            done

@@ -166,17 +166,26 @@ cobertura con otros ports.
 
 1. `scripts/update-sources.py` lee el feed oficial de Wispr, descarga el NUPKG,
    lo verifica contra el SHA-1 y el tamano publicados, calcula su SHA-256 y lee
-   la version de Electron del ejecutable de Windows para usar la misma.
+   la version de Electron del ejecutable de Windows para usar la misma. Si Wispr
+   republica una version con otro contenido, la vuelve a fijar y sube `pkgrel`.
 2. `scripts/aur-package.py sync` actualiza el PKGBUILD y `.SRCINFO`.
 3. `scripts/ci-build.sh` construye el paquete con `makepkg` en un contenedor
-   Arch limpio, ejecuta su `check()`, `namcap` y `tests/runtime-smoke.sh`, que
-   arranca la app sin pantalla y comprueba helper, ventanas, atajos, todas las
-   migraciones de la base de datos y el cierre limpio.
-4. Solo si todo pasa: commit en `main`, etiqueta `v<version>-<pkgrel>` y release.
+   Arch limpio y ejecuta su `check()`, `namcap` (cualquier error bloquea, salvo
+   los binarios bajo `/opt`) y `tests/runtime-smoke.sh`, que arranca la app sin
+   pantalla y comprueba helper, ventanas, atajos, todas las migraciones de la
+   base de datos y el cierre limpio.
+4. Solo si todo pasa, y solo en `main`: commit, etiqueta `v<version>-<pkgrel>`
+   y release.
+
+El cliente de Wispr no es codigo de confianza, asi que el job que lo construye
+y lo arranca tiene un token de solo lectura y no publica nada. Fija los pines
+antes de ejecutar nada y solo pasa esos valores; un segundo job parte de un
+checkout limpio, los valida y publica con los scripts del repositorio. Si una
+publicacion se queda a medias, la siguiente ejecucion la completa.
 
 Si algo falla, abre o actualiza una issue con la etiqueta `update-failure` y no
-publica nada; la siguiente ejecucion correcta la cierra. `ci.yml` repite los
-pasos 2 y 3 en cada push y pull request.
+publica nada; la siguiente ejecucion correcta en `main` la cierra. `ci.yml`
+repite los pasos 2 y 3 en cada push y pull request.
 
 ## Seguridad
 

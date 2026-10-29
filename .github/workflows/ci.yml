@@ -24,13 +24,19 @@ jobs:
       - name: Install git and Python
         run: pacman -Syu --noconfirm --needed git python
 
+      # The build runs Wispr's client, which is not trusted code.
       - name: Checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
 
       - name: Install package and test dependencies
         run: |
+          mapfile -t package_dependencies < <(
+            sed -n 's/^\t\(make\)\?depends = //p' packaging/aur/.SRCINFO
+          )
           pacman -S --noconfirm --needed dbus desktop-file-utils namcap shellcheck \
-            xorg-server-xvfb $(sed -n 's/^\t\(make\)\?depends = //p' packaging/aur/.SRCINFO)
+            xorg-server-xvfb "${package_dependencies[@]}"
           useradd --create-home builder
           install -d -o builder /var/cache/whsprflow-arch
           chown -R builder: "$GITHUB_WORKSPACE"
