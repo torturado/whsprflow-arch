@@ -501,9 +501,9 @@ function install(integration) {
         value.fileNames.length !== 1 ||
         value.textAreaContents.length !== 1 ||
         typeof value.fileNames[0] !== "string" ||
-        value.fileNames[0].length > 512 ||
+        Array.from(value.fileNames[0]).length > 512 ||
         typeof value.textAreaContents[0] !== "string" ||
-        value.textAreaContents[0].length > 6000 ||
+        Array.from(value.textAreaContents[0]).length > 6000 ||
         (value.screenReaderMode !== undefined &&
           typeof value.screenReaderMode !== "boolean")
       )

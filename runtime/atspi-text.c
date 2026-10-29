@@ -16,6 +16,7 @@
 #define MAX_IDE_CONTEXT_CHARS 6000
 #define MAX_IDE_FILENAME_CHARS 512
 #define MAX_IDE_FILENAME_BYTES (MAX_IDE_FILENAME_CHARS * 4)
+#define MAX_IDE_FILENAME_LABEL_DECORATION_BYTES 32
 #define MAX_IDE_APPLICATION_NAME_BYTES 128
 #define MAX_IDE_SELECTED_TABS 32
 #define MAX_URL_TREE_NODES 256
@@ -663,13 +664,39 @@ static void print_context(gboolean functioning, const TextData *data) {
 	fputs("}\n", stdout);
 }
 
+static gchar *ide_editor_label_decoration(gchar *name) {
+	gchar *separator = strrchr(name, ',');
+	if (separator == NULL || separator[1] != ' ') return NULL;
+	const gchar *suffix = separator + 2;
+	if (g_strcmp0(suffix, "preview") == 0 ||
+		g_strcmp0(suffix, "pinned") == 0)
+		return separator;
+	const gchar *group = NULL;
+	if (g_str_has_prefix(suffix, "Group ")) group = suffix + 6;
+	else if (g_str_has_prefix(suffix, "Editor Group ")) group = suffix + 13;
+	if (group == NULL || *group == '\0') return NULL;
+	gboolean nonzero = FALSE;
+	for (const guchar *cursor = (const guchar *)group; *cursor != '\0'; cursor++) {
+		if (!g_ascii_isdigit(*cursor)) return NULL;
+		if (*cursor != '0') nonzero = TRUE;
+	}
+	return nonzero ? separator : NULL;
+}
+
 static gchar *ide_file_name(const gchar *value) {
+	gsize maximum_label_bytes = MAX_IDE_FILENAME_BYTES +
+		MAX_IDE_FILENAME_LABEL_DECORATION_BYTES;
 	if (value == NULL ||
-		strnlen(value, MAX_IDE_FILENAME_BYTES + 1) > MAX_IDE_FILENAME_BYTES ||
+		strnlen(value, maximum_label_bytes + 1) > maximum_label_bytes ||
 		!g_utf8_validate(value, -1, NULL) || strstr(value, "://") != NULL)
 		return NULL;
 	gchar *name = g_path_get_basename(value);
 	g_strstrip(name);
+	gchar *decoration;
+	while ((decoration = ide_editor_label_decoration(name)) != NULL) {
+		*decoration = '\0';
+		g_strstrip(name);
+	}
 	glong length = g_utf8_strlen(name, -1);
 	const gchar *extension = strrchr(name, '.');
 	if (length <= 0 || length > MAX_IDE_FILENAME_CHARS || extension == NULL ||
