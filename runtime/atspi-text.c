@@ -32,8 +32,6 @@
 #define EDIT_OBSERVATION_INPUT_TIMEOUT_MS 1000
 #define EDIT_OBSERVATION_TIMEOUT_MS 12000
 #define EDIT_OBSERVATION_IDLE_MS 1000
-/* AT-SPI has no edit-transaction marker; only rapid single-character continuation is inferable. */
-#define EDIT_OBSERVATION_REPLACEMENT_GAP_MS 250
 
 typedef struct {
 	AtspiAccessible *accessible;
@@ -94,6 +92,7 @@ typedef struct {
 	gboolean changed;
 	gboolean replacement_pending;
 	gboolean replacement_started;
+	gboolean replacement_ambiguous;
 	gboolean finished;
 } EditObservation;
 
@@ -1348,11 +1347,30 @@ static gint event_text_length(AtspiEvent *event) {
 	return event->detail2;
 }
 
+static gchar *read_inserted_text(EditObservation *observation,
+		AtspiEvent *event) {
+	if (G_VALUE_HOLDS_STRING(&event->any_data)) {
+		const gchar *text = g_value_get_string(&event->any_data);
+		if (text != NULL && g_utf8_validate(text, -1, NULL))
+			return g_strdup(text);
+	}
+	gint length = event_text_length(event);
+	if (length <= 0 || event->detail1 > G_MAXINT - length) return NULL;
+	gint original_start = observation->span_start;
+	gint original_end = observation->span_end;
+	observation->span_start = event->detail1;
+	observation->span_end = event->detail1 + length;
+	gchar *text = read_observed_span(observation);
+	observation->span_start = original_start;
+	observation->span_end = original_end;
+	return text;
+}
+
 static gboolean finish_edit_observation(EditObservation *observation,
 		gboolean emit_update) {
 	if (observation->finished) return G_SOURCE_REMOVE;
 	if (emit_update && observation->armed && observation->paste_observed &&
-		observation->changed) {
+		observation->changed && !observation->replacement_ambiguous) {
 		gchar *edited_text = read_observed_span(observation);
 		if (edited_text != NULL && *edited_text != '\0' &&
 			g_strcmp0(edited_text, observation->pasted_text) != 0) {
@@ -1398,6 +1416,9 @@ static void edit_text_changed(AtspiEvent *event, void *user_data) {
 		if (offset < start) {
 			gint length = event_text_length(event);
 			if (length <= 0) return;
+			if (observation->replacement_pending &&
+				observation->replacement_started)
+				observation->replacement_ambiguous = TRUE;
 			observation->span_start += length;
 			observation->span_end += length;
 			if (observation->replacement_pending &&
@@ -1406,16 +1427,33 @@ static void edit_text_changed(AtspiEvent *event, void *user_data) {
 		} else if (offset < end) {
 			gint length = event_text_length(event);
 			if (length <= 0) return;
+			if (observation->replacement_pending &&
+				observation->replacement_started)
+				observation->replacement_ambiguous = TRUE;
 			observation->span_end += length;
 			observation->changed = TRUE;
 			observation->replacement_pending = FALSE;
 			observation->replacement_started = FALSE;
 		} else if (observation->replacement_pending &&
-			offset == observation->replacement_offset &&
-			(!observation->replacement_started ||
-				(event_text_length(event) == 1 &&
-					g_get_monotonic_time() - observation->last_change <=
-					EDIT_OBSERVATION_REPLACEMENT_GAP_MS * 1000))) {
+			offset == observation->replacement_offset) {
+			if (observation->replacement_started) {
+				gchar *text = read_inserted_text(observation, event);
+				if (text == NULL) {
+					observation->replacement_ambiguous = TRUE;
+					observation->replacement_pending = FALSE;
+					observation->replacement_started = FALSE;
+					return;
+				}
+				gboolean word_boundary = *text != '\0' &&
+					g_unichar_isspace(g_utf8_get_char(text));
+				g_free(text);
+				if (word_boundary) {
+					/* A separator ends the corrected word; later text is outside this span. */
+					observation->replacement_pending = FALSE;
+					observation->replacement_started = FALSE;
+					return;
+				}
+			}
 			gint length = event_text_length(event);
 			if (length <= 0) return;
 			observation->span_end += length;
@@ -1423,12 +1461,18 @@ static void edit_text_changed(AtspiEvent *event, void *user_data) {
 			observation->replacement_started = TRUE;
 			observation->changed = TRUE;
 		} else {
+			if (observation->replacement_pending &&
+				observation->replacement_started)
+				observation->replacement_ambiguous = TRUE;
 			observation->replacement_pending = FALSE;
 			observation->replacement_started = FALSE;
 		}
 	} else {
 		/* Text after the pasted span can belong to a later dictation. */
 		if (offset >= end) {
+			if (observation->replacement_pending &&
+				observation->replacement_started)
+				observation->replacement_ambiguous = TRUE;
 			observation->replacement_pending = FALSE;
 			observation->replacement_started = FALSE;
 			return;
