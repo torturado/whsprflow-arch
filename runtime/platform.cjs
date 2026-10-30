@@ -1239,7 +1239,7 @@ function install(integration) {
       (wayland && specialShortcuts.length === 0 && contextualPortal !== null);
     const refreshRegular =
       regularSignature !== regularShortcutSignature ||
-      (wayland ? !portal : refreshContextual || (!shortcutsReady && !x11Watcher));
+      (wayland ? !portal : !shortcutsReady && !x11Watcher);
     if (
       !refreshRegular &&
       !refreshContextual &&
