@@ -771,14 +771,20 @@ tampoco las implementa (inferido, §1.5).
      foco o al empezar otro dictado. Un pegado fallido o reemplazado, el cierre del
      helper y las preferencias desactivadas cancelan la observación. Sólo se
      observan campos que exponen texto editable por AT-SPI; los pegados con HTML no
-     se siguen.
+     se siguen. AT-SPI no expone límites de transacción ni intención del usuario:
+     mientras siga activo un reemplazo, las inserciones contiguas al final se
+     consideran parte de la revisión aunque incluyan espacios. Un texto añadido en
+     esa posición antes del límite de inactividad es indistinguible de la
+     continuación del reemplazo; una edición discontinua vuelve ambiguo el tramo y
+     suprime la actualización.
    - *Verificación*: el cliente 1.6.1297 en Xvfb/X11 aceptó el evento fd 3 con un
      `pasteId` conocido; el callback terminal de un solo uso recibió `pastedText` y
      `editedText`, el cliente respondió ACK para ese UUID y el consumidor oficial
      persistió `editedText` en el historial local. Un campo Chromium aislado probó
-     la secuencia de inserción y corrección, offsets Unicode, foco cambiado, texto
-     sin cambios, inserción fallida, cancelación y el límite antes del dictado
-     siguiente. Las dos preferencias desactivadas evitaron emitir el evento.
+     reemplazos completos de frases mediante teclas separadas, cadencia lenta,
+     offsets Unicode, una interrupción discontinua tras un espacio, foco cambiado,
+     texto sin cambios, inserción fallida, cancelación y el límite antes del
+     dictado siguiente. Las dos preferencias desactivadas evitaron emitir el evento.
      La ejecución no estaba autenticada: no afirma que una palabra aprendida se
      añadiera al diccionario ni que se sincronizara con el servicio.
    - *Esfuerzo y riesgo*: M; limitado al campo enfocado y al tramo pegado, pero

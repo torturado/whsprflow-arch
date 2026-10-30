@@ -1347,25 +1347,6 @@ static gint event_text_length(AtspiEvent *event) {
 	return event->detail2;
 }
 
-static gchar *read_inserted_text(EditObservation *observation,
-		AtspiEvent *event) {
-	if (G_VALUE_HOLDS_STRING(&event->any_data)) {
-		const gchar *text = g_value_get_string(&event->any_data);
-		if (text != NULL && g_utf8_validate(text, -1, NULL))
-			return g_strdup(text);
-	}
-	gint length = event_text_length(event);
-	if (length <= 0 || event->detail1 > G_MAXINT - length) return NULL;
-	gint original_start = observation->span_start;
-	gint original_end = observation->span_end;
-	observation->span_start = event->detail1;
-	observation->span_end = event->detail1 + length;
-	gchar *text = read_observed_span(observation);
-	observation->span_start = original_start;
-	observation->span_end = original_end;
-	return text;
-}
-
 static gboolean finish_edit_observation(EditObservation *observation,
 		gboolean emit_update) {
 	if (observation->finished) return G_SOURCE_REMOVE;
@@ -1436,26 +1417,9 @@ static void edit_text_changed(AtspiEvent *event, void *user_data) {
 			observation->replacement_started = FALSE;
 		} else if (observation->replacement_pending &&
 			offset == observation->replacement_offset) {
-			if (observation->replacement_started) {
-				gchar *text = read_inserted_text(observation, event);
-				if (text == NULL) {
-					observation->replacement_ambiguous = TRUE;
-					observation->replacement_pending = FALSE;
-					observation->replacement_started = FALSE;
-					return;
-				}
-				gboolean word_boundary = *text != '\0' &&
-					g_unichar_isspace(g_utf8_get_char(text));
-				g_free(text);
-				if (word_boundary) {
-					/* A separator ends the corrected word; later text is outside this span. */
-					observation->replacement_pending = FALSE;
-					observation->replacement_started = FALSE;
-					return;
-				}
-			}
 			gint length = event_text_length(event);
 			if (length <= 0) return;
+			/* AT-SPI has no transaction marker: endpoint inserts continue through spaces. */
 			observation->span_end += length;
 			observation->replacement_offset += length;
 			observation->replacement_started = TRUE;
