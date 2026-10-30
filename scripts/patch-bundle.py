@@ -213,6 +213,7 @@ MODULES = {
     "preferences": ({"xB"}, "splitKeybinds"),
     "ipc": ({"Bn"}, None),
     "channels": ({"tv"}, "ShowToast"),
+    "polish": ({"handlePolishUndo", "isPolishRunning"}, "Undo detected within"),
 }
 
 MODULE_HEAD = re.compile(r'(?<![\w$.])(\d+)\(([\w$]+),([\w$]+),([\w$]+)\)\{"use strict";')
@@ -220,12 +221,19 @@ WEBPACK_REQUIRE = re.compile(
     r"function ([\w$]+)\(e\)\{var ([\w$]+)=[\w$]+\[e\];if\(void 0!==\2\)return \2\.exports"
 )
 ENTRY_EXPORTS = re.compile(r"module\.exports=\{\}(?=\}\)\(\);\s*(?://# sourceMappingURL=\S+\s*)?$)")
+POLISH_UNDO_GUARD = re.compile(
+    rf"(?P<handler>{ID})=async\(\)=>\{{const (?P<owner>{ID})=\(0,(?P<owner_module>{ID})\.(?P<owner_getter>{ID})\)\(\);"
+    rf"if\(!(?P<record>{ID})\|\|!(?P<started>{ID})\|\|(?P=owner)!==(?P<record_owner>{ID})\|\|!\(0,(?P<valid_module>{ID})\.(?P<valid_getter>{ID})\)\((?P=owner)\)\)return;"
+    rf"const (?P<elapsed>{ID})=Date\.now\(\)-(?P=started)\.getTime\(\);"
+    rf"if\((?P=elapsed)>(?P<limit_module>{ID})\.(?P<limit>{ID})\)return;const"
+)
 
 
 def modules(source):
     heads = list(MODULE_HEAD.finditer(source))
     for index, head in enumerate(heads):
         declaration = re.compile(
+            rf"(?:{re.escape(head.group(4))}\.r\({re.escape(head.group(3))}\),)?"
             rf"{re.escape(head.group(4))}\.d\({re.escape(head.group(3))},\{{([^}}]*)\}}\)"
         ).match(source, head.end())
         if declaration:
@@ -261,12 +269,67 @@ def export_integration(source, errors):
         "module.exports={linuxIntegration:{"
         f"getState:()=>{module['state']}.RA,"
         f"getDictationState:()=>{module['dictation']}.ZZ,"
+        f"getPolishUndoDeadline:()=>{module['polish']}.getPolishUndoDeadline(),"
+        f"isPolishRunning:()=>{module['polish']}.isPolishRunning(),"
         f"updatePreferences:e=>{module['preferences']}.xB(e),"
         f"notifyError:e=>{module['ipc']}.Bn({module['state']}.RA.hubWindow,"
         f'{module["channels"]}.tv.ShowToast,{{message:e,type:"error",timeoutMs:8000}})'
         "}}"
     )
     return ENTRY_EXPORTS.sub(integration, source)
+
+
+def expose_polish_undo_deadline(source, errors):
+    matches = [
+        body
+        for _module_id, exports, body in modules(source)
+        if {"handlePolishUndo"} <= exports and "Undo detected within" in body
+    ]
+    if len(matches) != 1:
+        errors.append(f"module 'polish': expected 1 undo handler, found {len(matches)}")
+        return source
+
+    body = matches[0]
+    guard_matches = list(POLISH_UNDO_GUARD.finditer(body))
+    if len(guard_matches) != 1:
+        errors.append(
+            f"patch 'linux-polish-undo-deadline': expected 1 native guard, found {len(guard_matches)}"
+        )
+        return source
+    guard = guard_matches[0]
+    names = guard.groupdict()
+    if names["owner_module"] != names["valid_module"]:
+        errors.append("patch 'linux-polish-undo-deadline': owner checks use different modules")
+        return source
+
+    export = re.compile(rf"handlePolishUndo:\(\)=>({ID})")
+    exported = list(export.finditer(body))
+    if len(exported) != 1 or exported[0].group(1) != names["handler"]:
+        errors.append("patch 'linux-polish-undo-deadline': exported undo handler does not match its guard")
+        return source
+    if "getPolishUndoDeadline:" in body:
+        errors.append("patch 'linux-polish-undo-deadline': deadline export already exists")
+        return source
+
+    module = names["owner_module"]
+    deadline = (
+        f"getPolishUndoDeadline=()=>{{const {names['owner']}=(0,{module}.{names['owner_getter']})();"
+        f"if(!{names['record']}||!{names['started']}||{names['owner']}!=={names['record_owner']}||"
+        f"!(0,{module}.{names['valid_getter']})({names['owner']}))return null;"
+        f"const {names['elapsed']}=Date.now()-{names['started']}.getTime();"
+        f"if({names['elapsed']}>{names['limit_module']}.{names['limit']})return null;"
+        f"return Date.now()+Math.max(0,{names['limit_module']}.{names['limit']}-{names['elapsed']})}},"
+    )
+    body = body[: guard.start()] + deadline + body[guard.start() :]
+    body, count = export.subn(
+        lambda match: f"handlePolishUndo:()=>{match.group(1)},getPolishUndoDeadline:()=>getPolishUndoDeadline",
+        body,
+        count=1,
+    )
+    if count != 1:
+        errors.append("patch 'linux-polish-undo-deadline': could not export the native guard")
+        return source
+    return source.replace(matches[0], body, 1)
 
 
 def patch(source):
@@ -278,6 +341,7 @@ def patch(source):
             errors.append(f"patch '{item.name}': expected {item.expected} match(es), found {count}")
             continue
         source = regex.sub(lambda match: match.expand(item.replacement), source)
+    source = expose_polish_undo_deadline(source, errors)
     return export_integration(source, errors), errors
 
 

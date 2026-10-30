@@ -445,7 +445,7 @@ Windows tiene un `Send<Tipo>Request` explícito (**sí**), sólo el tipo en su m
 | # | Tipo | Qué hace la app (comportamiento visible) | Win | A | B | kukapu histórico |
 |---|---|---|---|---|---|---|
 | 1 | TextBoxInfo | Fija `textboxContents` del dictado en curso: before, after, selected, contents y editable. **Se envía al ASR como `before_text`/`after_text`/`selected_text`**; también decide los espacios en los bordes, la firma de email y la corrección de la afinidad del caret, y se retransmite a las extensiones | sí | impl: push tras `AppInfoUpdate` en `DictationStart`, con contexto AT-SPI del campo enfocado y editable | ausente | ausente |
-| 2 | KeypressEvent | Alimenta el servicio de teclado: PTT, manos libres, todos los atajos y el grabador de atajos | sí | impl: `emitKeys()` para atajos registrados y listener `before-input-event` de `install()` durante grabación/tecla pulsada | impl `capture/mod.rs:82–95` (todas las teclas por evdev/XInput2) | = B |
+| 2 | KeypressEvent | Alimenta el servicio de teclado: PTT, manos libres, todos los atajos y el grabador de atajos | sí | impl: `emitKeys()` para atajos registrados y combinaciones contextuales activas, más listener `before-input-event` de `install()` durante grabación/tecla pulsada | impl `capture/mod.rs:82–95` (todas las teclas por evdev/XInput2) | = B |
 | 3 | AppInfoUpdate | App, bundle y URL en primer plano. **Es la única fuente de `appName`/`appBundleID` del dictado** (`M.appName=""` en el reset); determina `appType` (estilo por tipo de app, formato Email/Slack, contexto IDE) y lo propaga al hub, al status y a gRPC `updateAppInfo` | sí | impl: `handle()`, caso `DictationStart`, con URL AT-SPI cuando `useAxContext` está activo | impl condicionado: `atspi_app.rs:115`, `kwin.rs:96`, `gnome.rs:103`, **sólo tras `SetFocusChangeDetectorState{active:true}`** (estado inicial `false`: `atspi_app.rs:170`, `kwin.rs:238`, `gnome.rs:173`) | = B |
 | 4 | PlayDictationStartSound | El hub reproduce el sonido de inicio si `enableSounds` | sí | impl: `playSound()` desde el caso `DictationStart`, cuerpo `true` sólo si `prefs.user.enableSounds !== false` | ausente | emulado en el main de kukapu en 1.6.957 (`linux-runtime-fixes.sh:156–175`); **no aplica a 1.6.1264** |
 | 5 | PlayDictationStopSound | Ídem, sonido de fin | sí | impl: `playSound()` desde el caso `DictationStop`, cuerpo `true` sólo si `prefs.user.enableSounds !== false` | ausente | ídem (`linux-runtime-fixes.sh:192–212`) |
@@ -661,21 +661,60 @@ tampoco las implementa (inferido, §1.5).
      gestor de historial conserve texto sensible. Si AT-SPI no entrega una selección,
      responde con cadenas vacías. No se simulan teclas en terminales.
 
-6. **Captura de teclado incompleta (A) o privilegiada (B).**
-   - *Qué se pierde*: A sólo registra atajos globales compatibles; `configureShortcuts()`
-     no instala como atajos globales las acciones `dismiss`, `paste_event`,
-     `copy_event` y `undo`. El listener `before-input-event` de `install()` sólo
-     reenvía las teclas mientras se graba un atajo o mientras una tecla ya está
-     pulsada. Así, Esc para cancelar el dictado y undo no funcionan fuera de la
-     ventana de Flow (inferido por los nombres de acción), y el grabador de atajos
-     sólo funciona con Flow enfocado. B captura todo, pero
-     necesita leer `/dev/input` (grupo `input` o ACL), un privilegio de nivel
-     keylogger.
-   - *Mecanismo*: en Hyprland, enlazar Esc dinámicamente y sólo durante el dictado
-     (`hyprctl keyword bindn …`, sin consumir la tecla, o un submap); en otros
-     compositores, el portal XDG GlobalShortcuts.
-   - *Esfuerzo*: M. *Riesgo*: medio (conflictos con el Esc de las aplicaciones y
-     limpieza si Flow muere).
+6. **Acciones contextuales del teclado fuera de la ventana de Flow.**
+   - *Contrato oficial*: `dismiss` usa el atajo de esa accion en las preferencias,
+     o Escape si no hay uno configurado. Su handler nativo llama a
+     `cancelPolishIfRunning()`, cierra el diff/aviso aplicable y envia
+     `UserActionEscape` al estado de dictado. Se registra solo durante los estados
+     `initializing`/`listening`, mientras Polish se ejecuta o con abierto el
+     contexto del diff.
+   - *Contrato oficial de Undo*: `prefs.cache.splitKeybinds` contiene los atajos
+     efectivos despues de combinar los valores oficiales y los del usuario. Su
+     Ctrl+Z predeterminado se asigna a `d.D.Undo`; el handler llama a
+     `handlePolishUndo()`. Ese handler solo marca `polishUndone` para el registro
+     activo del mismo propietario de autenticacion, mientras la insercion tenga
+     menos de 40 segundos. La tecla fisica tambien llega al editor enfocado; el
+     port solo ejecuta este registro nativo de Polish y nunca sintetiza Ctrl+Z
+     para deshacer texto arbitrario.
+   - *Mecanismo Linux*: X11 observa unicamente las combinaciones contextuales
+     activas con XRecord, sin agarrar ni consumir los eventos; envia sus eventos
+     de pulsacion y liberacion como `KeypressEvent` mientras la tecla fisica
+     sigue llegando a la ventana enfocada. Hyprland instala temporalmente binds
+     `non_consuming` para las mismas ventanas de estado. Los otros compositores
+     usan XDG GlobalShortcuts y reenvian el evento a la ventana enfocada mediante
+     `wtype`, porque el portal entrega activaciones globales. Si queda activo un
+     bind del portal despues de que la accion contextual termina, se reenvia la
+     tecla sin emitir un `KeypressEvent` al cliente. Se evita volver a procesar
+     una activacion causada por la propia reproduccion. Los conflictos con
+     atajos propios se comprueban contra `prefs.cache.splitKeybinds`; los binds
+     existentes de Hyprland tambien se respetan.
+   - *Ciclo de vida*: los binds se eliminan al salir del estado elegible, cambiar
+     los atajos, desconectar el helper, cerrar su proceso o salir de Flow. En X11
+     se suprimen en el observador los eventos de XTest que el propio helper
+     sintetiza para una combinacion contextual. X11 espera a que se suelten los
+     modificadores fisicos antes de armar esta supresion y la desarma al terminar
+     la secuencia sintetizada.
+   - *Verificacion*: Xvfb demuestra que el observador no existia en la revision
+     base, que Ctrl+Z y Escape siguen llegando a una ventana X11 externa cuando
+     tiene el foco, y que la parada y tres reinicios no dejan un observador activo.
+     En el cliente oficial 1.6.1297, un fixture local de dictado recibio la tecla
+     Escape por fd 3, ejecuto el handler original y paso a `dismissed` con una
+     peticion `DictationStop`. Un registro local de Polish valido para el fixture
+     paso por `handlePolishUndo()` y se guardo como `polishUndone=true`; el Ctrl+Z
+     tambien llego a la ventana X11 externa enfocada. El Ctrl+Z sintetizado por
+     el helper llego una vez a esa ventana y no produjo eventos para el handler ni cambio
+     el registro. La cuenta quedo desconectada y el onboarding incompleto: el
+     propietario y el stub de telemetria existen solo en el runtime instrumentado,
+     sin inicio de sesion, transcripcion ni resultado de Polish cloud.
+
+     Un cliente real de `linux-wayland-shortcuts` bajo un portal D-Bus privado
+     comprobo que una activacion de Escape obsoleta, ya inactiva, se reenvia una
+     sola vez con `wtype`, no llega como `KeypressEvent` y no se reproduce de
+     nuevo cuando el fixture genera otra activacion. El mismo fixture comprobo
+     una cancelacion local activa y la limpieza del bind. `wtype` fue un stub de
+     prueba: no hubo compositor ni entrega a una aplicacion Wayland. `sway` y
+     `weston` no estaban instalados; Hyprland headless fallo con `Cannot open
+     backend: no allocator available`. No se uso la sesion grafica activa.
 
 7. **Silenciar o pausar media al dictar (resuelto en A).**
    - *Preferencias*: `shouldMuteAudio` tiene por defecto el valor de

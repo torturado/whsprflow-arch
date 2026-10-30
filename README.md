@@ -10,9 +10,11 @@ Mantiene su instalador, su paquete AUR y su integracion con Hyprland, y cambia
 la parte que interactua con el sistema:
 
 - **Sin grupo `input` ni reglas udev.** Los atajos globales se registran en el
-  portal `GlobalShortcuts` y como binds temporales de Hyprland; el pegado usa el
-  protocolo de teclado virtual de Wayland (`wtype`) y `wl-copy`. Ningun proceso
-  necesita leer `/dev/input` ni escribir en `/dev/uinput`.
+  portal `GlobalShortcuts` y como binds temporales de Hyprland; en X11, los
+  atajos contextuales se observan con XRecord y llegan tambien a la ventana
+  enfocada. El pegado usa el protocolo de teclado virtual de Wayland (`wtype`)
+  y `wl-copy`. Ningun proceso necesita leer `/dev/input` ni escribir en
+  `/dev/uinput`.
 - **Indicador de dictado corregido en Hyprland.** Una regla de ventana aplicada
   en tiempo de ejecucion quita blur, sombra y borde, lo fija en todos los
   escritorios, lo coloca donde la app lo calcula y deja pasar los clics a las
@@ -36,7 +38,7 @@ port comunitario y puede romperse con una futura actualizacion del servicio.
 
 ## Compatibilidad y progreso
 
-Referencia: **Wispr Flow 1.6.1297**, revisada el **29 de octubre de 2026**.
+Referencia: **Wispr Flow 1.6.1297**, revisada el **30 de octubre de 2026**.
 La tabla refleja el codigo integrado en `main`. Es un seguimiento manual de
 funciones; no expresa un porcentaje de paridad con macOS o Windows.
 El objetivo principal es Arch x86_64 con Hyprland; el pegado Wayland depende
@@ -61,7 +63,7 @@ del protocolo de teclado virtual y puede no funcionar en GNOME o KDE.
 | Pegado en terminales | ✅ Implementada | Usa Ctrl+Shift+V en terminales conocidos. Falta verificarlo por terminal. |
 | Sonidos de inicio y fin | ✅ Implementada | Eventos del helper comprobados con el cliente; respetan la preferencia de sonidos. |
 | Indicador flotante de dictado | 🟡 Parcial | Integracion con Hyprland; en Wayland deja pasar el raton y no admite clics. |
-| Cancelar con Esc y deshacer desde otra app | 🟡 Parcial | Estas acciones no tienen atajos globales; requieren Flow enfocado. |
+| Cancelar con Esc y registrar el Undo de Polish desde otra app | ✅ Implementada | Esc cancela solo durante dictado activo o Polish/diff; Ctrl+Z llega a la ventana externa y el cliente marca solo el registro de Polish de la cuenta actual durante 40 s. El cliente oficial comprobó la cancelacion y el cambio del registro local con fixtures en X11; Ctrl+Z sintetico no genero eventos duplicados. Un portal D-Bus privado comprobo el reenvio de una activacion inactiva, la recursividad y la limpieza de binds. No se verifico una cuenta, una transcripcion/Polish cloud ni un compositor Wayland real; Flow no deshace texto arbitrario. |
 | Tecla Fn como atajo | ⬜ Pendiente | El firmware suele ocultarla a Linux. Se sustituyen los valores iniciales por Ctrl+Alt; no hay soporte general de Fn. |
 
 ### Contexto y edicion
@@ -122,8 +124,9 @@ equivalen a un porcentaje de funciones compatibles.
 - Conexion a Internet y unos 2.5 GB libres durante la construccion.
 - Una cuenta de Wispr.
 
-En X11 tambien funciona (atajos con `XGrabKey` y pegado con XTest), aunque la
-ruta probada a diario es Hyprland.
+En X11 tambien funciona: los atajos normales usan `XGrabKey`, las combinaciones
+contextuales se observan con XRecord y el pegado usa XTest. La ruta probada a
+diario es Hyprland.
 
 ## Instalacion desde el repositorio
 
@@ -222,7 +225,8 @@ exacta de su ejecutable; no usa `pkill` por nombre.
 - `scripts/patch-bundle.py` adapta el bundle principal: ventana Hub opaca, con
   marco y enfocable; datos en el directorio de usuario de Electron; callbacks de
   login por `argv`; omite la comprobacion de macOS "mover a Aplicaciones"; lanza
-  el helper Linux con un canal IPC; y exporta lo que necesita la capa Linux.
+  el helper Linux con un canal IPC; y expone la vigencia nativa del registro de
+  Polish para habilitar su accion Undo solo durante su ventana permitida.
   Cada ancla debe coincidir el numero exacto de veces o el script falla
   nombrando el parche y no escribe nada.
 - `runtime/main.cjs` pasa a ser el punto de entrada y carga el bundle parcheado.
@@ -232,8 +236,9 @@ exacta de su ejecutable; no usa `pkill` por nombre.
 - `runtime/helper.cjs` mantiene el protocolo original del helper sobre
   stdin/fd 3 y reenvia cada peticion al proceso principal.
 - `runtime/wayland-shortcuts.c` registra los atajos en el portal y los empareja
-  con binds Lua de Hyprland que emiten pulsacion y liberacion.
-- `runtime/x11-input.c` cubre X11: ventana activa, liberacion de atajos y pegado.
+  con binds Lua de Hyprland; los binds contextuales no consumen la pulsacion.
+- `runtime/x11-input.c` consulta la ventana activa, pega, libera atajos y
+  observa con XRecord las combinaciones contextuales sin capturar la entrada original.
 
 `docs/helper-contract.md` inventaria el contrato IPC del helper y compara su
 cobertura con otros ports.
