@@ -38,7 +38,7 @@ port comunitario y puede romperse con una futura actualizacion del servicio.
 
 ## Compatibilidad y progreso
 
-Referencia: **Wispr Flow 1.6.1297**, revisada el **29 de octubre de 2026**.
+Referencia: **Wispr Flow 1.6.1297**, revisada el **30 de octubre de 2026**.
 La tabla refleja el codigo integrado en `main`. Es un seguimiento manual de
 funciones; no expresa un porcentaje de paridad con macOS o Windows.
 El objetivo principal es Arch x86_64 con Hyprland; el pegado Wayland depende
@@ -63,7 +63,7 @@ del protocolo de teclado virtual y puede no funcionar en GNOME o KDE.
 | Pegado en terminales | ✅ Implementada | Usa Ctrl+Shift+V en terminales conocidos. Falta verificarlo por terminal. |
 | Sonidos de inicio y fin | ✅ Implementada | Eventos del helper comprobados con el cliente; respetan la preferencia de sonidos. |
 | Indicador flotante de dictado | 🟡 Parcial | Integracion con Hyprland; en Wayland deja pasar el raton y no admite clics. |
-| Cancelar con Esc y registrar el Undo de Polish desde otra app | 🟡 Parcial | Esc solo se registra al inicializar/escuchar dictado o con Polish/diff activo. Ctrl+Z llega normalmente al editor y al cliente, que solo marca el registro de Polish de la cuenta actual durante sus 40 s; Flow no sintetiza un undo de texto arbitrario. X11 comprueba el paso de teclas; Wayland pasa una prueba de protocolo, sin compositor real ni Polish autenticado. |
+| Cancelar con Esc y registrar el Undo de Polish desde otra app | ✅ Implementada | Esc cancela solo durante dictado activo o Polish/diff; Ctrl+Z llega a la ventana externa y el cliente marca solo el registro de Polish de la cuenta actual durante 40 s. El cliente oficial comprobó la cancelacion y el cambio del registro local con fixtures en X11; Ctrl+Z sintetico no genero eventos duplicados. Un portal D-Bus privado comprobo el reenvio de una activacion inactiva, la recursividad y la limpieza de binds. No se verifico una cuenta, una transcripcion/Polish cloud ni un compositor Wayland real; Flow no deshace texto arbitrario. |
 | Tecla Fn como atajo | ⬜ Pendiente | El firmware suele ocultarla a Linux. Se sustituyen los valores iniciales por Ctrl+Alt; no hay soporte general de Fn. |
 
 ### Contexto y edicion

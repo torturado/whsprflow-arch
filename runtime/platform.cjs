@@ -737,6 +737,18 @@ function install(integration) {
     return action === "dismiss" ? state.dismiss : action === "undo" && state.undo;
   }
 
+  function replayPortalShortcut(id, codes) {
+    if (!process.env.WAYLAND_DISPLAY || process.env.HYPRLAND_INSTANCE_SIGNATURE)
+      return;
+    replayingPortalShortcuts.add(id);
+    serializeInput(() => simulateShortcut(codes))
+      .catch((error) => integration.notifyError(error.message))
+      .finally(() => {
+        replayingPortalShortcuts.delete(id);
+        monitorContextualState();
+      });
+  }
+
   function forwardContextualShortcut(id, shortcut, release) {
     if (release) {
       const codes = contextualDown.get(id);
@@ -744,19 +756,18 @@ function install(integration) {
       monitorContextualState();
       return;
     }
-    if (contextualDown.has(id) || !contextualActionActive(shortcut.action)) return;
+    if (contextualDown.has(id)) return;
+    if (!contextualActionActive(shortcut.action)) {
+      // A portal binding can remain active briefly while Flow unregisters it.
+      // Its activation consumes the native key, so replay it without sending
+      // an inactive shortcut into the client's keyboard handler.
+      replayPortalShortcut(id, shortcut.codes);
+      return;
+    }
     emitContextualKeys(id, shortcut.codes, false);
     monitorContextualState();
 
-    if (process.env.WAYLAND_DISPLAY && !process.env.HYPRLAND_INSTANCE_SIGNATURE) {
-      replayingPortalShortcuts.add(id);
-      serializeInput(() => simulateShortcut(shortcut.codes))
-        .catch((error) => integration.notifyError(error.message))
-        .finally(() => {
-          replayingPortalShortcuts.delete(id);
-          monitorContextualState();
-        });
-    }
+    replayPortalShortcut(id, shortcut.codes);
   }
 
   function x11ShortcutForCodes(codes) {
