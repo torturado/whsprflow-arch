@@ -32,6 +32,8 @@
 #define EDIT_OBSERVATION_INPUT_TIMEOUT_MS 1000
 #define EDIT_OBSERVATION_TIMEOUT_MS 12000
 #define EDIT_OBSERVATION_IDLE_MS 1000
+/* AT-SPI has no edit-transaction marker; only rapid single-character continuation is inferable. */
+#define EDIT_OBSERVATION_REPLACEMENT_GAP_MS 250
 
 typedef struct {
 	AtspiAccessible *accessible;
@@ -91,6 +93,7 @@ typedef struct {
 	gboolean paste_observed;
 	gboolean changed;
 	gboolean replacement_pending;
+	gboolean replacement_started;
 	gboolean finished;
 } EditObservation;
 
@@ -1373,7 +1376,8 @@ static void edit_text_changed(AtspiEvent *event, void *user_data) {
 			observation->target) || event->type == NULL) return;
 	gboolean inserted = g_str_has_suffix(event->type, ":insert");
 	gboolean deleted = g_str_has_suffix(event->type, ":delete");
-	if ((!inserted && !deleted) || event->detail1 < 0 || event->detail2 <= 0)
+	if ((!inserted && !deleted) || event->detail1 < 0 || event->detail2 < 0 ||
+		(event->detail2 == 0 && event_text_length(event) <= 0))
 		return;
 
 	if (!observation->paste_observed) {
@@ -1396,18 +1400,37 @@ static void edit_text_changed(AtspiEvent *event, void *user_data) {
 			if (length <= 0) return;
 			observation->span_start += length;
 			observation->span_end += length;
-		} else if (offset < end || (observation->replacement_pending &&
-			offset == observation->replacement_offset)) {
+			if (observation->replacement_pending &&
+				offset <= observation->replacement_offset)
+				observation->replacement_offset += length;
+		} else if (offset < end) {
 			gint length = event_text_length(event);
 			if (length <= 0) return;
 			observation->span_end += length;
 			observation->changed = TRUE;
+			observation->replacement_pending = FALSE;
+			observation->replacement_started = FALSE;
+		} else if (observation->replacement_pending &&
+			offset == observation->replacement_offset &&
+			(!observation->replacement_started ||
+				(event_text_length(event) == 1 &&
+					g_get_monotonic_time() - observation->last_change <=
+					EDIT_OBSERVATION_REPLACEMENT_GAP_MS * 1000))) {
+			gint length = event_text_length(event);
+			if (length <= 0) return;
+			observation->span_end += length;
+			observation->replacement_offset += length;
+			observation->replacement_started = TRUE;
+			observation->changed = TRUE;
+		} else {
+			observation->replacement_pending = FALSE;
+			observation->replacement_started = FALSE;
 		}
-		observation->replacement_pending = FALSE;
 	} else {
 		/* Text after the pasted span can belong to a later dictation. */
 		if (offset >= end) {
 			observation->replacement_pending = FALSE;
+			observation->replacement_started = FALSE;
 			return;
 		}
 		gint length = event_text_length(event);
@@ -1425,8 +1448,10 @@ static void edit_text_changed(AtspiEvent *event, void *user_data) {
 			observation->changed = TRUE;
 			observation->replacement_offset = offset;
 			observation->replacement_pending = TRUE;
+			observation->replacement_started = FALSE;
 		} else {
 			observation->replacement_pending = FALSE;
+			observation->replacement_started = FALSE;
 		}
 	}
 	if (observation->changed) observation->last_change = g_get_monotonic_time();
