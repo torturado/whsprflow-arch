@@ -127,6 +127,12 @@ function keycode(input) {
 }
 
 function install(integration) {
+  const hyprlandWayland =
+    Boolean(process.env.HYPRLAND_INSTANCE_SIGNATURE) &&
+    Boolean(process.env.WAYLAND_DISPLAY) &&
+    process.env.WISPR_FLOW_BACKEND !== "x11" &&
+    process.env.ELECTRON_OZONE_PLATFORM_HINT !== "x11" &&
+    !process.argv.includes("--ozone-platform=x11");
   const resources = process.resourcesPath;
   const x11Input = join(resources, "bin/linux-x11-input");
   const atspiText = join(resources, "bin/linux-atspi-text");
@@ -1928,17 +1934,224 @@ function install(integration) {
     const statusTitles = ["Flow Status Indicator", "Status"];
     let statusWindow = null;
     let statusBounds = null;
+    let statusCompositorBounds = null;
+    let statusCursorPosition = null;
+    let statusCursorPollWindow = null;
+    let statusCursorPollTimer = null;
+    let statusCursorPollGeneration = 0;
+    let statusCursorPollFailed = false;
+    let statusMouseIgnored = true;
+    let statusPointerInputSupported = false;
+    let statusPointerInteractive = false;
+    let statusPointerApplied = null;
+    let statusPointerClientAddress = null;
+    let reportedStatusPointerInputSupported = null;
+    let reportedStatusPointerInteractive = null;
     let statusPlacement = Promise.resolve();
+    let statusGeometryGeneration = 0;
+    let statusGeometryQueryGeneration = 0;
+    let statusCompositorBoundsRefresh = null;
+    const invalidateStatusCompositorBounds = () => {
+      statusGeometryGeneration += 1;
+      statusCompositorBounds = null;
+    };
+    const statusCompositorBoundsMatchWindow = (window) => {
+      if (!statusCompositorBounds) return false;
+      const bounds = window.getBounds();
+      return (
+        bounds.width === statusCompositorBounds.width &&
+        bounds.height === statusCompositorBounds.height
+      );
+    };
+    const refreshStatusCompositorBounds = (window) => {
+      if (statusCompositorBoundsRefresh) return statusCompositorBoundsRefresh;
+      const generation = statusGeometryGeneration;
+      const queryGeneration = ++statusGeometryQueryGeneration;
+      const refresh = execute("hyprctl", ["-j", "clients"], {
+        timeout: 1000,
+      })
+        .then(({ stdout }) => {
+          if (
+            statusGeometryGeneration !== generation ||
+            statusGeometryQueryGeneration !== queryGeneration ||
+            statusWindow !== window ||
+            window.isDestroyed() ||
+            !window.isVisible()
+          )
+            return;
+          const client = JSON.parse(stdout).find(
+            (entry) =>
+              entry.pid === process.pid &&
+              statusTitles.includes(entry.initialTitle),
+          );
+          if (
+            !client ||
+            !Array.isArray(client.at) ||
+            client.at.length < 2 ||
+            !client.at.every(Number.isFinite) ||
+            !Array.isArray(client.size) ||
+            client.size.length < 2 ||
+            !client.size.every(Number.isFinite)
+          )
+            return;
+          statusCompositorBounds = {
+            x: client.at[0],
+            y: client.at[1],
+            width: client.size[0],
+            height: client.size[1],
+          };
+          const bounds = statusBounds;
+          if (
+            bounds &&
+            statusCompositorBoundsMatchWindow(window) &&
+            (client.at[0] !== Math.round(bounds.x) ||
+              client.at[1] !== Math.round(bounds.y) ||
+              !client.floating ||
+              !client.pinned)
+          )
+            // The accepted refresh may have superseded a placement query.
+            // Retry once the compositor reports the requested size so polling
+            // can stop without leaving the indicator at its old position.
+            placeStatusWindow();
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (statusCompositorBoundsRefresh === refresh)
+            statusCompositorBoundsRefresh = null;
+        });
+      statusCompositorBoundsRefresh = refresh;
+      return refresh;
+    };
+    const refreshStatusPointerInputSupport = async (window, generation) => {
+      let supported = false;
+      try {
+        const { stdout } = await execute(
+          "hyprctl",
+          ["-j", "getoption", "input:follow_mouse"],
+          { timeout: 1000 },
+        );
+        const option = JSON.parse(stdout);
+        supported = option.int === 3 && statusPointerWindowAvailable(window);
+      } catch {
+        supported = false;
+      }
+      if (
+        statusCursorPollGeneration !== generation ||
+        statusCursorPollWindow !== window ||
+        window.isDestroyed() ||
+        !window.isVisible() ||
+        !setStatusPointerInputSupported(supported)
+      )
+        return;
+      const interactive = statusPointerShouldBeInteractive();
+      statusPointerInteractive = interactive;
+      if (!applyStatusPointerRouting(window, interactive))
+        placeStatusWindow();
+    };
+    const stopStatusCursorPolling = () => {
+      statusCursorPollGeneration += 1;
+      if (statusCursorPollTimer) clearTimeout(statusCursorPollTimer);
+      statusCursorPollTimer = null;
+      statusCursorPollWindow = null;
+      statusCursorPosition = null;
+    };
+    const pollStatusCursor = async (window, generation) => {
+      const isCurrentPoll = () =>
+        statusCursorPollGeneration === generation &&
+        statusCursorPollWindow === window &&
+        !window.isDestroyed() &&
+        window.isVisible();
+      if (!isCurrentPoll()) return;
+      try {
+        const [{ stdout }] = await Promise.all([
+          execute("hyprctl", ["-j", "cursorpos"], { timeout: 1000 }),
+          refreshStatusPointerInputSupport(window, generation),
+          !statusCompositorBoundsMatchWindow(window) &&
+            refreshStatusCompositorBounds(window),
+        ]);
+        if (!isCurrentPoll()) return;
+        const point = JSON.parse(stdout);
+        if (!Number.isFinite(point.x) || !Number.isFinite(point.y))
+          throw new Error("Hyprland returned invalid cursor coordinates");
+        statusCursorPosition = { x: point.x, y: point.y };
+        statusCursorPollFailed = false;
+      } catch (error) {
+        if (!isCurrentPoll()) return;
+        statusCursorPosition = null;
+        if (!statusCursorPollFailed) {
+          statusCursorPollFailed = true;
+          console.error(`Hyprland status cursor query failed: ${error.message}`);
+        }
+      }
+      if (isCurrentPoll())
+        statusCursorPollTimer = setTimeout(
+          () => void pollStatusCursor(window, generation),
+          32,
+        );
+    };
+    const startStatusCursorPolling = (window) => {
+      if (!hyprlandWayland || statusCursorPollWindow === window) return;
+      stopStatusCursorPolling();
+      statusCursorPollWindow = window;
+      statusCursorPollFailed = false;
+      void pollStatusCursor(window, statusCursorPollGeneration);
+    };
     // Registered synchronously so the rule exists before the overlay maps.
-    // Hyprland hit-tests windows by their rectangle, ignoring the transparent
-    // input region, so only no_focus lets clicks reach the windows below.
+    // Hyprland hit-tests the status window's rectangle. Keep it out of that
+    // hit-test until Flow's alpha catch-rect poll marks a control interactive.
+    const supportsStatusPointerInput = () => {
+      try {
+        const option = JSON.parse(
+          execFileSync("hyprctl", ["-j", "getoption", "input:follow_mouse"], {
+            encoding: "utf8",
+            timeout: 1000,
+          }),
+        );
+        return option.int === 3;
+      } catch {
+        return false;
+      }
+    };
+    const statusPointerWindowAvailable = (window) =>
+      hyprlandWayland &&
+      Boolean(window) &&
+      statusWindow === window &&
+      !window.isDestroyed() &&
+      !window.isFocusable();
+    const canUseStatusPointerInput = () =>
+      statusPointerWindowAvailable(statusWindow) &&
+      supportsStatusPointerInput();
+    const statusPointerShouldBeInteractive = () =>
+      statusPointerInputSupported &&
+      !statusMouseIgnored &&
+      integration.getState().systemState === "active";
+    const setStatusPointerInputSupported = (supported) => {
+      const changed = statusPointerInputSupported !== supported;
+      if (changed) {
+        statusPointerInputSupported = supported;
+        statusPointerApplied = null;
+      }
+      if (
+        statusWindow &&
+        reportedStatusPointerInputSupported !== statusPointerInputSupported
+      ) {
+        reportedStatusPointerInputSupported = statusPointerInputSupported;
+        console.info(
+          `Hyprland status indicator mouse controls ${statusPointerInputSupported ? "available with input:follow_mouse=3" : "disabled; input:follow_mouse=3 is required on Wayland"}`,
+        );
+      }
+      return changed;
+    };
     const configureStatusRule = () => {
+      const supported = Boolean(canUseStatusPointerInput());
+      setStatusPointerInputSupported(supported);
+      statusPointerInteractive = statusPointerShouldBeInteractive();
       try {
         const output = execFileSync(
           "hyprctl",
           [
             "eval",
-            `hl.window_rule({name="wispr_flow_status",match={class="^${appId}$",title="^(${statusTitles.join("|")})$"},float=true,pin=true,no_focus=true,no_follow_mouse=true,no_shortcuts_inhibit=true,no_blur=true,no_shadow=true,no_dim=true,no_anim=true,decorate=false,border_size=0,rounding=0})`,
+            `hl.window_rule({name="wispr_flow_status",match={class="^${appId}$",title="^(${statusTitles.join("|")})$"},float=true,pin=true,no_focus=true,no_shortcuts_inhibit=true,no_blur=true,no_shadow=true,no_dim=true,no_anim=true,decorate=false,border_size=0,rounding=0})`,
           ],
           { encoding: "utf8", timeout: 1000 },
         );
@@ -1947,32 +2160,114 @@ function install(integration) {
         console.error(`Hyprland status rule failed: ${error.message}`);
       }
     };
+    const applyStatusPointerRouting = (window, interactive) => {
+      const address = statusPointerClientAddress;
+      if (
+        !hyprlandWayland ||
+        (interactive && !statusPointerInputSupported) ||
+        !address ||
+        statusWindow !== window ||
+        window.isDestroyed() ||
+        !window.isVisible()
+      )
+        return false;
+
+      const target = `window="address:${address}"`;
+      const action = [
+        `hl.dispatch(hl.dsp.window.set_prop({prop="no_focus",value="${interactive ? "0" : "1"}",${target}}))`,
+        // Query and refresh in the same compositor turn so movement between
+        // the renderer's alpha poll and this transition cannot leave the old
+        // surface as the pointer target.
+        "hl.dispatch(hl.dsp.cursor.move(hl.get_cursor_pos()))",
+      ].join(";");
+      try {
+        const output = execFileSync("hyprctl", ["eval", action], {
+          encoding: "utf8",
+          timeout: 1000,
+        });
+        if (!output.startsWith("ok")) throw new Error(output.trim());
+        statusPointerApplied = interactive;
+        if (reportedStatusPointerInteractive !== interactive) {
+          reportedStatusPointerInteractive = interactive;
+          console.info(
+            `Hyprland status indicator pointer routing ${interactive ? "enabled for Flow's reported controls" : "passed through to the underlying window"}`,
+          );
+        }
+        return true;
+      } catch (error) {
+        console.error(`Hyprland status pointer routing failed: ${error.message}`);
+        return false;
+      }
+    };
     const placeStatusWindow = () => {
+      const window = statusWindow;
+      const bounds = statusBounds;
+      const geometryGeneration = statusGeometryGeneration;
       statusPlacement = statusPlacement
         .then(async () => {
-          if (!statusBounds || !statusWindow?.isVisible()) return;
+          if (
+            !bounds ||
+            !window ||
+            window.isDestroyed() ||
+            !window.isVisible()
+          )
+            return;
+          const queryGeneration = ++statusGeometryQueryGeneration;
           const { stdout } = await execute("hyprctl", ["-j", "clients"], {
             timeout: 1000,
           });
+          if (
+            statusWindow !== window ||
+            statusBounds !== bounds ||
+            statusGeometryGeneration !== geometryGeneration ||
+            statusGeometryQueryGeneration !== queryGeneration ||
+            window.isDestroyed() ||
+            !window.isVisible()
+          )
+            return;
           const client = JSON.parse(stdout).find(
             (entry) =>
               entry.pid === process.pid &&
               statusTitles.includes(entry.initialTitle),
           );
-          if (!client) return;
-          const x = Math.round(statusBounds.x);
-          const y = Math.round(statusBounds.y);
+          if (
+            !client ||
+            !Array.isArray(client.at) ||
+            client.at.length < 2 ||
+            !client.at.every(Number.isFinite) ||
+            !Array.isArray(client.size) ||
+            client.size.length < 2 ||
+            !client.size.every(Number.isFinite)
+          ) {
+            statusCompositorBounds = null;
+            return;
+          }
+          statusCompositorBounds = {
+            x: client.at[0],
+            y: client.at[1],
+            width: client.size[0],
+            height: client.size[1],
+          };
+          if (statusPointerClientAddress !== client.address) {
+            statusPointerClientAddress = client.address;
+            statusPointerApplied = null;
+          }
+          if (statusPointerApplied !== statusPointerInteractive)
+            applyStatusPointerRouting(window, statusPointerInteractive);
+          const x = Math.round(bounds.x);
+          const y = Math.round(bounds.y);
           // Toggling floating mode drops the pin and recentres the window, so
           // both are restored along with the position.
-          const window = `window="address:${client.address}"`;
+          const address = `window="address:${client.address}"`;
           const actions = [
             !client.floating &&
-              `hl.dsp.window.float({action="enable",${window}})`,
-            !client.pinned && `hl.dsp.window.pin({action="enable",${window}})`,
+              `hl.dsp.window.float({action="enable",${address}})`,
+            !client.pinned && `hl.dsp.window.pin({action="enable",${address}})`,
             (client.at[0] !== x || client.at[1] !== y) &&
-              `hl.dsp.window.move({x=${x},y=${y},${window}})`,
+              `hl.dsp.window.move({x=${x},y=${y},${address}})`,
           ].filter(Boolean);
           if (actions.length === 0) return;
+          const moving = client.at[0] !== x || client.at[1] !== y;
           const { stdout: result } = await execute(
             "hyprctl",
             [
@@ -1982,6 +2277,21 @@ function install(integration) {
             { timeout: 1000 },
           );
           if (!result.startsWith("ok")) throw new Error(result.trim());
+          if (
+            statusWindow !== window ||
+            statusBounds !== bounds ||
+            statusGeometryGeneration !== geometryGeneration ||
+            window.isDestroyed() ||
+            !window.isVisible()
+          )
+            return;
+          if (moving) {
+            statusCompositorBounds = {
+              ...statusCompositorBounds,
+              x,
+              y,
+            };
+          }
         })
         .catch((error) =>
           console.error(`Hyprland status placement failed: ${error.message}`),
@@ -1989,18 +2299,107 @@ function install(integration) {
     };
     configureStatusRule();
     app.on("wispr-linux-status-window-created", (window, bounds) => {
+      if (statusWindow !== window) stopStatusCursorPolling();
       statusWindow = window;
       statusBounds = bounds;
+      invalidateStatusCompositorBounds();
+      statusCursorPosition = null;
+      statusMouseIgnored = true;
+      statusPointerInputSupported = false;
+      statusPointerInteractive = false;
+      statusPointerApplied = null;
+      statusPointerClientAddress = null;
+      reportedStatusPointerInputSupported = null;
+      reportedStatusPointerInteractive = null;
+      // Reapply after creation so Hyprland refreshes the rule against the
+      // mapped indicator instead of missing it during startup.
+      configureStatusRule();
+      window.__wisprFlowStatusCursor = () => {
+        if (
+          statusWindow !== window ||
+          window.isDestroyed() ||
+          !statusCursorPosition ||
+          !statusCompositorBounds
+        )
+          return { x: -1, y: -1 };
+        const electronBounds = window.getBounds();
+        if (
+          !Number.isFinite(electronBounds.x) ||
+          !Number.isFinite(electronBounds.y) ||
+          electronBounds.width !== statusCompositorBounds.width ||
+          electronBounds.height !== statusCompositorBounds.height
+        )
+          return { x: -1, y: -1 };
+        // Electron can report a zero Wayland origin while Hyprland has the mapped bounds.
+        return {
+          x:
+            statusCursorPosition.x -
+            statusCompositorBounds.x +
+            electronBounds.x,
+          y:
+            statusCursorPosition.y -
+            statusCompositorBounds.y +
+            electronBounds.y,
+        };
+      };
+      const originalSetIgnoreMouseEvents =
+        window.setIgnoreMouseEvents.bind(window);
+      window.setIgnoreMouseEvents = (ignore, ...args) => {
+        // Electron applies Wayland input-region changes on a later surface
+        // commit. Hyprland's no_focus rule already controls this window's hit
+        // testing, so keep the gate in one compositor instead of racing that
+        // asynchronous commit against pointer-focus refresh.
+        if (statusWindow !== window || !hyprlandWayland) {
+          originalSetIgnoreMouseEvents(ignore, ...args);
+          if (statusWindow !== window) return;
+        }
+        statusMouseIgnored = Boolean(ignore);
+        const interactive = statusPointerShouldBeInteractive();
+        if (statusPointerInteractive === interactive) return;
+        statusPointerInteractive = interactive;
+        applyStatusPointerRouting(window, interactive);
+        placeStatusWindow();
+      };
       for (const method of ["setBounds", "setContentBounds"]) {
         const original = window[method].bind(window);
         window[method] = (next, ...rest) => {
           original(next, ...rest);
           if (statusWindow !== window) return;
           statusBounds = { ...statusBounds, ...next };
+          invalidateStatusCompositorBounds();
           placeStatusWindow();
         };
       }
-      window.on("show", placeStatusWindow);
+      window.on("resize", () => {
+        if (statusWindow !== window) return;
+        invalidateStatusCompositorBounds();
+        void refreshStatusCompositorBounds(window);
+      });
+      window.on("hide", () => {
+        if (statusWindow !== window) return;
+        stopStatusCursorPolling();
+        invalidateStatusCompositorBounds();
+        statusMouseIgnored = true;
+        statusPointerInteractive = false;
+        statusPointerApplied = null;
+      });
+      window.on("show", () => {
+        invalidateStatusCompositorBounds();
+        startStatusCursorPolling(window);
+        placeStatusWindow();
+      });
+      if (window.isVisible()) startStatusCursorPolling(window);
+      window.on("closed", () => {
+        if (statusWindow !== window) return;
+        stopStatusCursorPolling();
+        statusWindow = null;
+        statusBounds = null;
+        invalidateStatusCompositorBounds();
+        statusPointerInputSupported = false;
+        statusPointerInteractive = false;
+        statusPointerApplied = null;
+        statusPointerClientAddress = null;
+      });
     });
 
     const socket = createConnection(
@@ -2016,6 +2415,7 @@ function install(integration) {
         placeStatusWindow();
       if (line.startsWith("configreloaded>>")) {
         configureStatusRule();
+        placeStatusWindow();
         regularShortcutSignature = "";
         contextualShortcutSignature = "";
         registerShortcuts().catch((error) =>

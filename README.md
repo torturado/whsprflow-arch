@@ -17,8 +17,9 @@ la parte que interactua con el sistema:
   `/dev/uinput`.
 - **Indicador de dictado corregido en Hyprland.** Una regla de ventana aplicada
   en tiempo de ejecucion quita blur, sombra y borde, lo fija en todos los
-  escritorios, lo coloca donde la app lo calcula y deja pasar los clics a las
-  ventanas de debajo. No modifica tu configuracion.
+  escritorios y lo coloca donde la app lo calcula. En Hyprland con
+  `input:follow_mouse=3`, Cancelar y Detener responden a clics sin quitar el
+  foco de teclado del editor. No modifica tu configuracion.
 - **Escalado de texto de GNOME.** Chromium multiplicaba la escala de Wayland por
   `text-scaling-factor` y el compositor recortaba las ventanas. La app ignora ese
   factor solo en su proceso principal; el navegador que abre para el login
@@ -38,7 +39,7 @@ port comunitario y puede romperse con una futura actualizacion del servicio.
 
 ## Compatibilidad y progreso
 
-Referencia: **Wispr Flow 1.6.1297**, revisada el **30 de octubre de 2026**.
+Referencia: **Wispr Flow 1.6.1324**, revisada el **31 de octubre de 2026**.
 La tabla refleja el codigo integrado en `main`. Es un seguimiento manual de
 funciones; no expresa un porcentaje de paridad con macOS o Windows.
 El objetivo principal es Arch x86_64 con Hyprland; el pegado Wayland depende
@@ -62,7 +63,7 @@ del protocolo de teclado virtual y puede no funcionar en GNOME o KDE.
 | Pegado y resultado de insercion | ✅ Implementada | `wtype` y `wl-copy` en Wayland; XTest en X11; se emite `PasteOutcome`. Falta verificar el pegado real en aplicaciones. |
 | Pegado en terminales | ✅ Implementada | Usa Ctrl+Shift+V en terminales conocidos. Falta verificarlo por terminal. |
 | Sonidos de inicio y fin | ✅ Implementada | Eventos del helper comprobados con el cliente; respetan la preferencia de sonidos. |
-| Indicador flotante de dictado | 🟡 Parcial | Integracion con Hyprland; en Wayland deja pasar el raton y no admite clics. |
+| Indicador flotante de dictado | ✅ Implementada | [Issue #8](https://github.com/torturado/whsprflow-arch/issues/8): en Hyprland 0.56.2 anidado dentro de KWin virtual, `input:follow_mouse=3` permite usar Cancelar y Detener sin quitar el foco del editor. Con `follow_mouse=1` los controles se deshabilitan y los clics pasan al editor; los cambios en caliente se recogen mientras el indicador está visible y volver a `3` recupera los controles. La prueba usa una cuenta desconectada y un fixture local transitorio; comprueba el IPC original y `PasteText` del helper en el mismo editor, no una sesión autenticada ni una transcripción u operación cloud. Otros modos y compositores no están verificados. |
 | Cancelar con Esc y registrar el Undo de Polish desde otra app | ✅ Implementada | Esc cancela solo durante dictado activo o Polish/diff; Ctrl+Z llega a la ventana externa y el cliente marca solo el registro de Polish de la cuenta actual durante 40 s. El cliente oficial comprobó la cancelacion y el cambio del registro local con fixtures en X11; Ctrl+Z sintetico no genero eventos duplicados. Un portal D-Bus privado comprobo el reenvio de una activacion inactiva, la recursividad y la limpieza de binds. No se verifico una cuenta, una transcripcion/Polish cloud ni un compositor Wayland real; Flow no deshace texto arbitrario. |
 | Tecla Fn como atajo | ⬜ Pendiente | El firmware suele ocultarla a Linux. Se sustituyen los valores iniciales por Ctrl+Alt; no hay soporte general de Fn. |
 
@@ -280,8 +281,11 @@ namespaces del kernel.
 
 ## Limitaciones conocidas
 
-- El indicador de dictado no admite clics en Wayland: deja pasar el raton para
-  no bloquear el centro de la pantalla.
+- El control por raton del indicador se ha probado en Hyprland 0.56.2, en una
+  sesion privada anidada dentro de KWin virtual, y requiere
+  `input:follow_mouse=3`. En `follow_mouse=1` los controles se deshabilitan y
+  los clics pasan a la ventana inferior. Otros modos y compositores Wayland no
+  estan verificados.
 - La musica se puede pausar desde Ajustes > Experimental o silenciar desde
   Ajustes > Sistema mientras dictas. Las llamadas identificadas con rol de
   comunicacion no se silencian y el audio se restaura al terminar el dictado.

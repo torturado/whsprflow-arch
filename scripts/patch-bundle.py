@@ -111,6 +111,13 @@ PATCHES = [
         rf'title:"Flow Status Indicator"[^;]*?\}}\);let {ID};)',
         rf'\1{ELECTRON_APP}.emit("wispr-linux-status-window-created",\3,\2);',
     ),
+    Patch(
+        # Electron reports a zero screen cursor on this Wayland backend. Read
+        # Hyprland's cursor position at display cadence for the alpha hit test.
+        "status-alpha-catch-rect-poll",
+        rf'(\(\$=\(0,{ID}\.Bi\)\(e)(\)\))',
+        r'\1,void 0,16\2',
+    ),
 ]
 
 HUB_PRELOAD_PATCHES = [
@@ -332,6 +339,62 @@ def expose_polish_undo_deadline(source, errors):
     return source.replace(matches[0], body, 1)
 
 
+def patch_status_alpha_cursor(source, errors):
+    anchor = "ignoreMouseEventsWhenNotInAlphaRegion took"
+    if source.count(anchor) != 1:
+        errors.append(
+            "patch 'status-alpha-wayland-cursor': expected one alpha-poll module, "
+            f"found {source.count(anchor)}"
+        )
+        return source
+
+    anchor_offset = source.index(anchor)
+    module_pattern = re.compile(r"(?:^|[},])\d+\(e,t,n\)\{")
+    starts = list(module_pattern.finditer(source[:anchor_offset]))
+    end_match = module_pattern.search(source, anchor_offset)
+    if not starts or not end_match:
+        errors.append(
+            "patch 'status-alpha-wayland-cursor': could not isolate the alpha-poll module"
+        )
+        return source
+
+    start = starts[-1].start()
+    end = end_match.start()
+    module = source[start:end]
+    export = re.search(rf"Bi:\(\)=>({ID})", module)
+    if not export:
+        errors.append(
+            "patch 'status-alpha-wayland-cursor': alpha-poll export was not found"
+        )
+        return source
+
+    window_match = re.search(
+        rf"(?:^|[,;]){re.escape(export.group(1))}=\(({ID}),[^)]*\)=>", module
+    )
+    if not window_match:
+        errors.append(
+            "patch 'status-alpha-wayland-cursor': alpha-poll window parameter was not found"
+        )
+        return source
+
+    window = window_match.group(1)
+    cursor_pattern = re.compile(rf"({ID})\.screen\.getCursorScreenPoint\(\)")
+    if len(list(cursor_pattern.finditer(module))) != 2:
+        errors.append(
+            "patch 'status-alpha-wayland-cursor': expected two global cursor reads"
+        )
+        return source
+
+    module = cursor_pattern.sub(
+        lambda match: (
+            f"{window}.__wisprFlowStatusCursor?.()??"
+            f"{match.group(1)}.screen.getCursorScreenPoint()"
+        ),
+        module,
+    )
+    return source[:start] + module + source[end:]
+
+
 def patch(source):
     errors = []
     for item in PATCHES:
@@ -341,6 +404,7 @@ def patch(source):
             errors.append(f"patch '{item.name}': expected {item.expected} match(es), found {count}")
             continue
         source = regex.sub(lambda match: match.expand(item.replacement), source)
+    source = patch_status_alpha_cursor(source, errors)
     source = expose_polish_undo_deadline(source, errors)
     return export_integration(source, errors), errors
 
