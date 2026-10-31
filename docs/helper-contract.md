@@ -855,3 +855,35 @@ no usa esos parches ni B: instala A y adapta su bundle con `scripts/patch-bundle
   `DictationStart` y `DictationStop` de `handle()`; la antigua recomendación de
   parchear el main para emularlos queda obsoleta. Sigue abierto el silencio de otras
   sesiones de audio que se infiere del helper de Windows (los puntos 1 y 7 de §4.1).
+
+## 5. Entrada del indicador flotante en Hyprland
+
+La integración Linux del cliente 1.6.1337 controla la ventana `Status` desde
+`runtime/platform.cjs`. Mantiene la regla `no_focus` mientras el puntero está
+fuera de una región interactiva y habilita el hit test de Hyprland cuando Flow
+informa de los controles Cancelar o Detener.
+
+Hyprland 0.56.2 no aplica `no_follow_mouse` a la ruta de refoco de un clic en
+`input:follow_mouse=1`: al pulsar llama a `refocus()`. El modo 3 omite ese
+refoco. Por eso, cuando el usuario conserva el modo 1, el proceso principal
+prepara una restauración en el helper y cambia el valor de Hyprland en memoria
+a 3 mientras Flow informa que el puntero está sobre un control. Al salir de la
+región, el proceso activa primero `no_focus` y restaura el valor original. No
+escribe archivos de configuración. El modo 3 configurado por el usuario sigue
+funcionando directamente; los demás modos conservan el paso de clics y no
+habilitan controles.
+
+La ruta de restauración también cubre hide/show, cierre de la ventana, recarga
+de configuración, salida normal y caída del proceso principal. Si el proceso
+principal desaparece durante la interacción, el helper restaura el modo 1 al
+perder su canal IPC. El helper sólo restaura si Hyprland sigue en el modo 3 que
+activó la app.
+
+En Hyprland 0.56.2 anidado dentro de KWin virtual, la verificación con un
+puntero Wayland nativo confirmó Cancelar y Detener, el IPC original, el foco y
+la selección de un editor externo durante pulsación y liberación, el pegado
+inmediato mediante `PasteText`, el hover entre dos aplicaciones, el cambio en
+caliente 1↔3, el paso de clics transparentes y el modo 2 sin captura. La misma
+sesión comprobó resize/move, hide/show, recarga y restauración tras salida y
+caída. Otros compositores y los demás valores de `input:follow_mouse` no se han
+verificado.
