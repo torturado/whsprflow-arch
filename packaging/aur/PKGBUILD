@@ -2,7 +2,7 @@
 # Contributor: Albert Alvarez Estelles <114157589+kukapu@users.noreply.github.com>
 
 pkgname=whsprflow-arch
-pkgver=1.6.1324
+pkgver=1.6.1337
 pkgrel=1
 pkgdesc='Unofficial Wispr Flow desktop client for Arch Linux and Hyprland, without input-group access'
 arch=('x86_64')
@@ -85,7 +85,7 @@ source=(
 )
 noextract=("${_nupkg}" "${_electron_zip}")
 sha256sums=(
-  '2d920e39137bc0450a01f7b7f56aee39c20321c383d7058d383d9a6892bb126a'
+  '0d18b76d32f6c2a7cb40be3e36db8a876a8eb8ced1e2783974ad41a29ffb2450'
   '73d7d6fe120c998db75834c23c8ce7ce8390607c198b2e167a28acd7937bef22'
   'c9bd0419f77efb3b5d3a691fda04e265f740ad8dc195f0b56003cdeac92e9a34'
   'cbe2dd440d17a6ec1ad84af085c49b01b772a8dfa853f6a947a38482e8cad6f9'
