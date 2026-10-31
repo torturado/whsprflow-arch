@@ -2000,6 +2000,19 @@ function install(integration) {
             width: client.size[0],
             height: client.size[1],
           };
+          const bounds = statusBounds;
+          if (
+            bounds &&
+            statusCompositorBoundsMatchWindow(window) &&
+            (client.at[0] !== Math.round(bounds.x) ||
+              client.at[1] !== Math.round(bounds.y) ||
+              !client.floating ||
+              !client.pinned)
+          )
+            // The accepted refresh may have superseded a placement query.
+            // Retry once the compositor reports the requested size so polling
+            // can stop without leaving the indicator at its old position.
+            placeStatusWindow();
         })
         .catch(() => {})
         .finally(() => {
