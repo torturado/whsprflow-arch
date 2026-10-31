@@ -1948,6 +1948,93 @@ function install(integration) {
     let reportedStatusPointerInputSupported = null;
     let reportedStatusPointerInteractive = null;
     let statusPlacement = Promise.resolve();
+    let statusGeometryGeneration = 0;
+    let statusGeometryQueryGeneration = 0;
+    let statusCompositorBoundsRefresh = null;
+    const invalidateStatusCompositorBounds = () => {
+      statusGeometryGeneration += 1;
+      statusCompositorBounds = null;
+    };
+    const statusCompositorBoundsMatchWindow = (window) => {
+      if (!statusCompositorBounds) return false;
+      const bounds = window.getBounds();
+      return (
+        bounds.width === statusCompositorBounds.width &&
+        bounds.height === statusCompositorBounds.height
+      );
+    };
+    const refreshStatusCompositorBounds = (window) => {
+      if (statusCompositorBoundsRefresh) return statusCompositorBoundsRefresh;
+      const generation = statusGeometryGeneration;
+      const queryGeneration = ++statusGeometryQueryGeneration;
+      const refresh = execute("hyprctl", ["-j", "clients"], {
+        timeout: 1000,
+      })
+        .then(({ stdout }) => {
+          if (
+            statusGeometryGeneration !== generation ||
+            statusGeometryQueryGeneration !== queryGeneration ||
+            statusWindow !== window ||
+            window.isDestroyed() ||
+            !window.isVisible()
+          )
+            return;
+          const client = JSON.parse(stdout).find(
+            (entry) =>
+              entry.pid === process.pid &&
+              statusTitles.includes(entry.initialTitle),
+          );
+          if (
+            !client ||
+            !Array.isArray(client.at) ||
+            client.at.length < 2 ||
+            !client.at.every(Number.isFinite) ||
+            !Array.isArray(client.size) ||
+            client.size.length < 2 ||
+            !client.size.every(Number.isFinite)
+          )
+            return;
+          statusCompositorBounds = {
+            x: client.at[0],
+            y: client.at[1],
+            width: client.size[0],
+            height: client.size[1],
+          };
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (statusCompositorBoundsRefresh === refresh)
+            statusCompositorBoundsRefresh = null;
+        });
+      statusCompositorBoundsRefresh = refresh;
+      return refresh;
+    };
+    const refreshStatusPointerInputSupport = async (window, generation) => {
+      let supported = false;
+      try {
+        const { stdout } = await execute(
+          "hyprctl",
+          ["-j", "getoption", "input:follow_mouse"],
+          { timeout: 1000 },
+        );
+        const option = JSON.parse(stdout);
+        supported = option.int === 3 && statusPointerWindowAvailable(window);
+      } catch {
+        supported = false;
+      }
+      if (
+        statusCursorPollGeneration !== generation ||
+        statusCursorPollWindow !== window ||
+        window.isDestroyed() ||
+        !window.isVisible() ||
+        !setStatusPointerInputSupported(supported)
+      )
+        return;
+      const interactive = statusPointerShouldBeInteractive();
+      statusPointerInteractive = interactive;
+      if (!applyStatusPointerRouting(window, interactive))
+        placeStatusWindow();
+    };
     const stopStatusCursorPolling = () => {
       statusCursorPollGeneration += 1;
       if (statusCursorPollTimer) clearTimeout(statusCursorPollTimer);
@@ -1963,9 +2050,12 @@ function install(integration) {
         window.isVisible();
       if (!isCurrentPoll()) return;
       try {
-        const { stdout } = await execute("hyprctl", ["-j", "cursorpos"], {
-          timeout: 1000,
-        });
+        const [{ stdout }] = await Promise.all([
+          execute("hyprctl", ["-j", "cursorpos"], { timeout: 1000 }),
+          refreshStatusPointerInputSupport(window, generation),
+          !statusCompositorBoundsMatchWindow(window) &&
+            refreshStatusCompositorBounds(window),
+        ]);
         if (!isCurrentPoll()) return;
         const point = JSON.parse(stdout);
         if (!Number.isFinite(point.x) || !Number.isFinite(point.y))
@@ -2009,23 +2099,25 @@ function install(integration) {
         return false;
       }
     };
-    const canUseStatusPointerInput = () =>
+    const statusPointerWindowAvailable = (window) =>
       hyprlandWayland &&
-      statusWindow &&
-      !statusWindow.isDestroyed() &&
-      !statusWindow.isFocusable() &&
+      Boolean(window) &&
+      statusWindow === window &&
+      !window.isDestroyed() &&
+      !window.isFocusable();
+    const canUseStatusPointerInput = () =>
+      statusPointerWindowAvailable(statusWindow) &&
       supportsStatusPointerInput();
     const statusPointerShouldBeInteractive = () =>
       statusPointerInputSupported &&
       !statusMouseIgnored &&
       integration.getState().systemState === "active";
-    const configureStatusRule = () => {
-      const supported = Boolean(canUseStatusPointerInput());
-      if (statusPointerInputSupported !== supported) {
+    const setStatusPointerInputSupported = (supported) => {
+      const changed = statusPointerInputSupported !== supported;
+      if (changed) {
         statusPointerInputSupported = supported;
         statusPointerApplied = null;
       }
-      statusPointerInteractive = statusPointerShouldBeInteractive();
       if (
         statusWindow &&
         reportedStatusPointerInputSupported !== statusPointerInputSupported
@@ -2035,6 +2127,12 @@ function install(integration) {
           `Hyprland status indicator mouse controls ${statusPointerInputSupported ? "available with input:follow_mouse=3" : "disabled; input:follow_mouse=3 is required on Wayland"}`,
         );
       }
+      return changed;
+    };
+    const configureStatusRule = () => {
+      const supported = Boolean(canUseStatusPointerInput());
+      setStatusPointerInputSupported(supported);
+      statusPointerInteractive = statusPointerShouldBeInteractive();
       try {
         const output = execFileSync(
           "hyprctl",
@@ -2053,7 +2151,7 @@ function install(integration) {
       const address = statusPointerClientAddress;
       if (
         !hyprlandWayland ||
-        !statusPointerInputSupported ||
+        (interactive && !statusPointerInputSupported) ||
         !address ||
         statusWindow !== window ||
         window.isDestroyed() ||
@@ -2091,6 +2189,7 @@ function install(integration) {
     const placeStatusWindow = () => {
       const window = statusWindow;
       const bounds = statusBounds;
+      const geometryGeneration = statusGeometryGeneration;
       statusPlacement = statusPlacement
         .then(async () => {
           if (
@@ -2100,12 +2199,15 @@ function install(integration) {
             !window.isVisible()
           )
             return;
+          const queryGeneration = ++statusGeometryQueryGeneration;
           const { stdout } = await execute("hyprctl", ["-j", "clients"], {
             timeout: 1000,
           });
           if (
             statusWindow !== window ||
             statusBounds !== bounds ||
+            statusGeometryGeneration !== geometryGeneration ||
+            statusGeometryQueryGeneration !== queryGeneration ||
             window.isDestroyed() ||
             !window.isVisible()
           )
@@ -2137,25 +2239,20 @@ function install(integration) {
             statusPointerClientAddress = client.address;
             statusPointerApplied = null;
           }
+          if (statusPointerApplied !== statusPointerInteractive)
+            applyStatusPointerRouting(window, statusPointerInteractive);
           const x = Math.round(bounds.x);
           const y = Math.round(bounds.y);
           // Toggling floating mode drops the pin and recentres the window, so
           // both are restored along with the position.
           const address = `window="address:${client.address}"`;
-          const pointerInteractive = statusPointerInteractive;
-          const applyPointerState =
-            statusPointerApplied !== pointerInteractive;
           const actions = [
-            applyPointerState &&
-              `hl.dsp.window.set_prop({prop="no_focus",value="${pointerInteractive ? "0" : "1"}",${address}})`,
             !client.floating &&
               `hl.dsp.window.float({action="enable",${address}})`,
             !client.pinned && `hl.dsp.window.pin({action="enable",${address}})`,
             (client.at[0] !== x || client.at[1] !== y) &&
               `hl.dsp.window.move({x=${x},y=${y},${address}})`,
           ].filter(Boolean);
-          if (statusPointerInputSupported && applyPointerState)
-            actions.push("hl.dsp.cursor.move(hl.get_cursor_pos())");
           if (actions.length === 0) return;
           const moving = client.at[0] !== x || client.at[1] !== y;
           const { stdout: result } = await execute(
@@ -2170,6 +2267,7 @@ function install(integration) {
           if (
             statusWindow !== window ||
             statusBounds !== bounds ||
+            statusGeometryGeneration !== geometryGeneration ||
             window.isDestroyed() ||
             !window.isVisible()
           )
@@ -2181,15 +2279,6 @@ function install(integration) {
               y,
             };
           }
-          if (applyPointerState) {
-            statusPointerApplied = pointerInteractive;
-            if (reportedStatusPointerInteractive !== pointerInteractive) {
-              reportedStatusPointerInteractive = pointerInteractive;
-              console.info(
-                `Hyprland status indicator pointer routing ${pointerInteractive ? "enabled for Flow's reported controls" : "passed through to the underlying window"}`,
-              );
-            }
-          }
         })
         .catch((error) =>
           console.error(`Hyprland status placement failed: ${error.message}`),
@@ -2200,7 +2289,7 @@ function install(integration) {
       if (statusWindow !== window) stopStatusCursorPolling();
       statusWindow = window;
       statusBounds = bounds;
-      statusCompositorBounds = null;
+      invalidateStatusCompositorBounds();
       statusCursorPosition = null;
       statusMouseIgnored = true;
       statusPointerInputSupported = false;
@@ -2264,19 +2353,25 @@ function install(integration) {
           original(next, ...rest);
           if (statusWindow !== window) return;
           statusBounds = { ...statusBounds, ...next };
-          statusCompositorBounds = null;
+          invalidateStatusCompositorBounds();
           placeStatusWindow();
         };
       }
+      window.on("resize", () => {
+        if (statusWindow !== window) return;
+        invalidateStatusCompositorBounds();
+        void refreshStatusCompositorBounds(window);
+      });
       window.on("hide", () => {
         if (statusWindow !== window) return;
         stopStatusCursorPolling();
-        statusCompositorBounds = null;
+        invalidateStatusCompositorBounds();
         statusMouseIgnored = true;
         statusPointerInteractive = false;
         statusPointerApplied = null;
       });
       window.on("show", () => {
+        invalidateStatusCompositorBounds();
         startStatusCursorPolling(window);
         placeStatusWindow();
       });
@@ -2286,7 +2381,7 @@ function install(integration) {
         stopStatusCursorPolling();
         statusWindow = null;
         statusBounds = null;
-        statusCompositorBounds = null;
+        invalidateStatusCompositorBounds();
         statusPointerInputSupported = false;
         statusPointerInteractive = false;
         statusPointerApplied = null;
