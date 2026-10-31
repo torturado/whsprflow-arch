@@ -1944,8 +1944,6 @@ function install(integration) {
     let statusPointerInputSupported = false;
     let statusPointerInteractive = false;
     let statusPointerApplied = null;
-    let statusPointerRefreshPending = false;
-    let statusPointerRefreshQueued = false;
     let statusPointerClientAddress = null;
     let reportedStatusPointerInputSupported = null;
     let reportedStatusPointerInteractive = null;
@@ -1956,7 +1954,6 @@ function install(integration) {
       statusCursorPollTimer = null;
       statusCursorPollWindow = null;
       statusCursorPosition = null;
-      statusPointerRefreshQueued = false;
     };
     const pollStatusCursor = async (window, generation) => {
       const isCurrentPoll = () =>
@@ -1975,14 +1972,6 @@ function install(integration) {
           throw new Error("Hyprland returned invalid cursor coordinates");
         statusCursorPosition = { x: point.x, y: point.y };
         statusCursorPollFailed = false;
-        if (statusPointerRefreshPending && !statusPointerRefreshQueued) {
-          statusPointerRefreshQueued = true;
-          setTimeout(() => {
-            if (statusCursorPollGeneration !== generation) return;
-            statusPointerRefreshQueued = false;
-            placeStatusWindow();
-          }, 0);
-        }
       } catch (error) {
         if (!isCurrentPoll()) return;
         statusCursorPosition = null;
@@ -2035,7 +2024,6 @@ function install(integration) {
       if (statusPointerInputSupported !== supported) {
         statusPointerInputSupported = supported;
         statusPointerApplied = null;
-        if (!supported) statusPointerRefreshPending = false;
       }
       statusPointerInteractive = statusPointerShouldBeInteractive();
       if (
@@ -2059,6 +2047,45 @@ function install(integration) {
         if (!output.startsWith("ok")) throw new Error(output.trim());
       } catch (error) {
         console.error(`Hyprland status rule failed: ${error.message}`);
+      }
+    };
+    const applyStatusPointerRouting = (window, interactive) => {
+      const address = statusPointerClientAddress;
+      if (
+        !hyprlandWayland ||
+        !statusPointerInputSupported ||
+        !address ||
+        statusWindow !== window ||
+        window.isDestroyed() ||
+        !window.isVisible()
+      )
+        return false;
+
+      const target = `window="address:${address}"`;
+      const action = [
+        `hl.dispatch(hl.dsp.window.set_prop({prop="no_focus",value="${interactive ? "0" : "1"}",${target}}))`,
+        // Query and refresh in the same compositor turn so movement between
+        // the renderer's alpha poll and this transition cannot leave the old
+        // surface as the pointer target.
+        "hl.dispatch(hl.dsp.cursor.move(hl.get_cursor_pos()))",
+      ].join(";");
+      try {
+        const output = execFileSync("hyprctl", ["eval", action], {
+          encoding: "utf8",
+          timeout: 1000,
+        });
+        if (!output.startsWith("ok")) throw new Error(output.trim());
+        statusPointerApplied = interactive;
+        if (reportedStatusPointerInteractive !== interactive) {
+          reportedStatusPointerInteractive = interactive;
+          console.info(
+            `Hyprland status indicator pointer routing ${interactive ? "enabled for Flow's reported controls" : "passed through to the underlying window"}`,
+          );
+        }
+        return true;
+      } catch (error) {
+        console.error(`Hyprland status pointer routing failed: ${error.message}`);
+        return false;
       }
     };
     const placeStatusWindow = () => {
@@ -2127,24 +2154,8 @@ function install(integration) {
             (client.at[0] !== x || client.at[1] !== y) &&
               `hl.dsp.window.move({x=${x},y=${y},${address}})`,
           ].filter(Boolean);
-          const refreshPointer =
-            statusPointerInputSupported &&
-            ((applyPointerState &&
-              (pointerInteractive ||
-                statusPointerApplied === true ||
-                statusPointerApplied === null)) ||
-              statusPointerRefreshPending);
-          let cursorRefreshRequested = false;
-          if (refreshPointer) {
-            const point = statusCursorPosition;
-            statusPointerRefreshPending = true;
-            if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
-              actions.push(
-                `hl.dsp.cursor.move({x=${Math.round(point.x)},y=${Math.round(point.y)}})`,
-              );
-              cursorRefreshRequested = true;
-            }
-          }
+          if (statusPointerInputSupported && applyPointerState)
+            actions.push("hl.dsp.cursor.move(hl.get_cursor_pos())");
           if (actions.length === 0) return;
           const moving = client.at[0] !== x || client.at[1] !== y;
           const { stdout: result } = await execute(
@@ -2179,7 +2190,6 @@ function install(integration) {
               );
             }
           }
-          if (cursorRefreshRequested) statusPointerRefreshPending = false;
         })
         .catch((error) =>
           console.error(`Hyprland status placement failed: ${error.message}`),
@@ -2196,8 +2206,6 @@ function install(integration) {
       statusPointerInputSupported = false;
       statusPointerInteractive = false;
       statusPointerApplied = null;
-      statusPointerRefreshPending = false;
-      statusPointerRefreshQueued = false;
       statusPointerClientAddress = null;
       reportedStatusPointerInputSupported = null;
       reportedStatusPointerInteractive = null;
@@ -2235,12 +2243,19 @@ function install(integration) {
       const originalSetIgnoreMouseEvents =
         window.setIgnoreMouseEvents.bind(window);
       window.setIgnoreMouseEvents = (ignore, ...args) => {
-        originalSetIgnoreMouseEvents(ignore, ...args);
-        if (statusWindow !== window) return;
+        // Electron applies Wayland input-region changes on a later surface
+        // commit. Hyprland's no_focus rule already controls this window's hit
+        // testing, so keep the gate in one compositor instead of racing that
+        // asynchronous commit against pointer-focus refresh.
+        if (statusWindow !== window || !hyprlandWayland) {
+          originalSetIgnoreMouseEvents(ignore, ...args);
+          if (statusWindow !== window) return;
+        }
         statusMouseIgnored = Boolean(ignore);
         const interactive = statusPointerShouldBeInteractive();
         if (statusPointerInteractive === interactive) return;
         statusPointerInteractive = interactive;
+        applyStatusPointerRouting(window, interactive);
         placeStatusWindow();
       };
       for (const method of ["setBounds", "setContentBounds"]) {
@@ -2260,7 +2275,6 @@ function install(integration) {
         statusMouseIgnored = true;
         statusPointerInteractive = false;
         statusPointerApplied = null;
-        statusPointerRefreshPending = false;
       });
       window.on("show", () => {
         startStatusCursorPolling(window);
@@ -2276,8 +2290,6 @@ function install(integration) {
         statusPointerInputSupported = false;
         statusPointerInteractive = false;
         statusPointerApplied = null;
-        statusPointerRefreshPending = false;
-        statusPointerRefreshQueued = false;
         statusPointerClientAddress = null;
       });
     });
