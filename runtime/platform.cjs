@@ -2044,8 +2044,66 @@ function install(integration) {
         throw new Error("Hyprland returned an invalid follow_mouse mode");
       return option.int;
     };
-    const sendStatusPointerRecoveryMessage = (type) => {
-      if (helper?.connected) helper.send({ type });
+    const statusPointerRecoverySendFailed = (child, message) => {
+      if (helper !== child || statusPointerRecoveryChild !== child) return;
+      if (
+        message.type === "status-pointer-follow-mouse-prepare" &&
+        statusPointerRecoveryPending !== message.requestId
+      )
+        return;
+      if (statusPointerRecoveryTimer)
+        clearTimeout(statusPointerRecoveryTimer);
+      statusPointerRecoveryTimer = null;
+      statusPointerRecoveryReady = false;
+      statusPointerRecoveryPending = null;
+      statusPointerRecoveryAttempted = false;
+      statusPointerApplied = null;
+      if (message.type === "status-pointer-follow-mouse-prepare") {
+        reportStatusPointerRecoveryUnavailable();
+        scheduleStatusPointerRecoveryRetry(
+          statusPointerRecoveryWindow,
+          child,
+        );
+        return;
+      }
+      if (
+        message.type !== "status-pointer-follow-mouse-activate" &&
+        statusPointerFollowMouseOverride === null
+      )
+        return;
+      statusPointerInputSupported = false;
+      statusPointerInteractive = false;
+      const window = statusWindow;
+      if (
+        window &&
+        !window.isDestroyed() &&
+        window.isVisible()
+      )
+        applyStatusPointerRouting(window, false);
+    };
+    const sendStatusPointerRecoveryMessage = (message) => {
+      const child = statusPointerRecoveryChild;
+      let sent = false;
+      if (helper === child && child?.connected && child.killed !== true) {
+        try {
+          sent =
+            child.send(message, (error) => {
+              if (error) statusPointerRecoverySendFailed(child, message);
+            }) !== false;
+        } catch (error) {
+          if (
+            error?.code !== "EPIPE" &&
+            error?.code !== "ERR_IPC_CHANNEL_CLOSED"
+          )
+            throw error;
+        }
+      }
+      if (sent) return true;
+      statusPointerRecoveryReady = false;
+      statusPointerRecoveryPending = null;
+      statusPointerRecoveryAttempted = false;
+      statusPointerApplied = null;
+      return false;
     };
     const clearStatusPointerRecovery = () => {
       if (statusPointerRecoveryTimer)
@@ -2056,7 +2114,9 @@ function install(integration) {
       statusPointerRecoveryAttempted = false;
       statusPointerRecoveryWindow = null;
       statusPointerRecoveryFailureReported = false;
-      sendStatusPointerRecoveryMessage("status-pointer-follow-mouse-clear");
+      sendStatusPointerRecoveryMessage({
+        type: "status-pointer-follow-mouse-clear",
+      });
     };
     const reportStatusPointerRecoveryUnavailable = () => {
       if (statusPointerRecoveryFailureReported) return;
@@ -2076,6 +2136,7 @@ function install(integration) {
           statusPointerRecoveryChild !== child ||
           helper !== child ||
           !child.connected ||
+          child.killed === true ||
           statusPointerRecoveryWindow !== window ||
           statusWindow !== window ||
           window.isDestroyed() ||
@@ -2101,6 +2162,7 @@ function install(integration) {
         !child ||
         helper !== child ||
         !child.connected ||
+        child.killed === true ||
         statusPointerRecoveryReady ||
         statusPointerRecoveryPending !== null ||
         statusPointerRecoveryAttempted
@@ -2110,11 +2172,15 @@ function install(integration) {
       statusPointerRecoveryPending = requestId;
       statusPointerRecoveryAttempted = true;
       statusPointerRecoveryWindow = window;
-      child.send({
+      if (!sendStatusPointerRecoveryMessage({
         type: "status-pointer-follow-mouse-prepare",
         requestId,
         originalMode: 1,
-      });
+      })) {
+        reportStatusPointerRecoveryUnavailable();
+        scheduleStatusPointerRecoveryRetry(window, child);
+        return;
+      }
       const timer = setTimeout(() => {
         if (
           statusPointerRecoveryTimer !== timer ||
@@ -2159,18 +2225,26 @@ function install(integration) {
       }
       return changed;
     };
+    const statusPointerRecoveryAvailable = () =>
+      statusPointerRecoveryReady &&
+      statusPointerRecoveryChild?.connected === true &&
+      statusPointerRecoveryChild.killed !== true &&
+      helper === statusPointerRecoveryChild;
     const trackStatusPointerInputMode = (actualMode) => {
       statusPointerInputModeGeneration += 1;
       if (!Number.isInteger(actualMode))
         return setStatusPointerInputSupported(false);
 
       let mode = actualMode;
+      let overrideReleased = false;
       if (statusPointerFollowMouseOverride !== null) {
         if (actualMode === 3) mode = statusPointerFollowMouseOverride;
         else {
           // An observed mode change away from the temporary value belongs to
           // the user; stop claiming ownership so teardown cannot overwrite it.
           statusPointerFollowMouseOverride = null;
+          statusPointerApplied = null;
+          overrideReleased = true;
         }
       }
       const modeChanged = statusPointerFollowMouseMode !== mode;
@@ -2187,16 +2261,20 @@ function install(integration) {
       )
         clearStatusPointerRecovery();
       const supported =
-        mode === 3 || (mode === 1 && statusPointerRecoveryReady);
-      return setStatusPointerInputSupported(supported) || modeChanged;
+        mode === 3 || (mode === 1 && statusPointerRecoveryAvailable());
+      return (
+        setStatusPointerInputSupported(supported) ||
+        modeChanged ||
+        overrideReleased
+      );
     };
     const restoreStatusPointerFollowMouseOverride = () => {
       statusPointerInputModeGeneration += 1;
       const originalMode = statusPointerFollowMouseOverride;
       if (originalMode === null) {
-        sendStatusPointerRecoveryMessage(
-          "status-pointer-follow-mouse-clear",
-        );
+        sendStatusPointerRecoveryMessage({
+          type: "status-pointer-follow-mouse-clear",
+        });
         return true;
       }
       try {
@@ -2215,9 +2293,9 @@ function install(integration) {
         const restoredMode = readStatusPointerFollowMouseMode();
         if (restoredMode === 3) return false;
         statusPointerFollowMouseOverride = null;
-        sendStatusPointerRecoveryMessage(
-          "status-pointer-follow-mouse-clear",
-        );
+        sendStatusPointerRecoveryMessage({
+          type: "status-pointer-follow-mouse-clear",
+        });
         statusPointerFollowMouseMode = restoredMode;
         statusPointerApplied = null;
         return true;
@@ -2339,6 +2417,8 @@ function install(integration) {
       supportsStatusPointerInput();
     const statusPointerShouldBeInteractive = () =>
       statusPointerInputSupported &&
+      (statusPointerFollowMouseMode !== 1 ||
+        statusPointerRecoveryAvailable()) &&
       !statusMouseIgnored &&
       integration.getState().systemState === "active";
     const configureStatusRule = () => {
@@ -2447,7 +2527,8 @@ function install(integration) {
 
       const useSeparatePointerMode =
         interactive && statusPointerFollowMouseMode === 1;
-      if (useSeparatePointerMode && !statusPointerRecoveryReady) return false;
+      if (useSeparatePointerMode && !statusPointerRecoveryAvailable())
+        return false;
       if (
         useSeparatePointerMode ||
         (!interactive && statusPointerFollowMouseOverride !== null)
@@ -2458,9 +2539,16 @@ function install(integration) {
         // windows. Arm the helper before temporarily switching this control
         // interaction to mode 3 so a main-process crash can restore mode 1.
         statusPointerFollowMouseOverride = 1;
-        sendStatusPointerRecoveryMessage(
-          "status-pointer-follow-mouse-activate",
-        );
+        if (
+          !sendStatusPointerRecoveryMessage({
+            type: "status-pointer-follow-mouse-activate",
+          })
+        ) {
+          statusPointerFollowMouseOverride = null;
+          statusPointerInputSupported = false;
+          statusPointerInteractive = false;
+          return applyStatusPointerRouting(window, false);
+        }
       }
 
       const target = `window="address:${address}"`;
@@ -2492,9 +2580,9 @@ function install(integration) {
         if (useSeparatePointerMode) {
           if (readStatusPointerFollowMouseMode() !== 3) {
             statusPointerFollowMouseOverride = null;
-            sendStatusPointerRecoveryMessage(
-              "status-pointer-follow-mouse-clear",
-            );
+            sendStatusPointerRecoveryMessage({
+              type: "status-pointer-follow-mouse-clear",
+            });
             statusPointerApplied = null;
             return false;
           }
@@ -2508,9 +2596,9 @@ function install(integration) {
             return false;
           }
           statusPointerFollowMouseOverride = null;
-          sendStatusPointerRecoveryMessage(
-            "status-pointer-follow-mouse-clear",
-          );
+          sendStatusPointerRecoveryMessage({
+            type: "status-pointer-follow-mouse-clear",
+          });
           statusPointerFollowMouseMode = restoredMode;
         }
         statusPointerApplied = interactive;

@@ -118,4 +118,8 @@ process.stdin.on("end", () => {
   restoreFollowMouseOverride();
   process.exit(0);
 });
+process.once("SIGTERM", () => {
+  restoreFollowMouseOverride();
+  process.exit(0);
+});
 process.once("exit", restoreFollowMouseOverride);

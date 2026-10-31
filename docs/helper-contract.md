@@ -874,15 +874,20 @@ funcionando directamente; los demás modos conservan el paso de clics y no
 habilitan controles.
 
 El proceso habilita los controles del modo 1 solo después de que el helper
-confirma que puede restaurar el modo ante una caída. La petición lleva un ID y
-queda asociada al helper y a la ventana `Status` visible; una respuesta tardía,
-de un helper reemplazado o de una ventana que se ocultó se descarta. Si la
-preparación vence o falla, el indicador permanece en paso y la app reintenta
+confirma que puede restaurar el modo ante una caída y mientras ese mismo helper
+sigue conectado y no ha comenzado su terminación. Una disponibilidad antigua
+no habilita los controles durante la sustitución del proceso. La petición lleva
+un ID y queda asociada al helper y a la ventana `Status` visible; una respuesta
+tardía, de un helper reemplazado o de una ventana que se ocultó se descarta. Si
+la preparación vence o falla, el indicador permanece en paso y la app reintenta
 con una pausa de un segundo. Solo puede haber una petición de preparación
 pendiente; su timeout y la pausa antes del siguiente intento comparten un único
 temporizador. Ocultar/cerrar el indicador, cambiar de modo, recargar la
 configuración, reemplazar/desconectar el helper o salir cancela la espera y
 limpia el estado de recuperación.
+Si IPC se cierra entre la comprobación del helper y el envío, la app invalida
+esa preparación y mantiene el indicador en paso hasta que el helper vigente la
+confirme de nuevo.
 
 Si la app observa un cambio externo a modo 2 mientras mantiene su anulación,
 libera la propiedad del valor y deja el modo 2 intacto. Una recarga de
@@ -895,8 +900,11 @@ restaurar el modo 1 anterior.
 La ruta de restauración también cubre hide/show, cierre de la ventana, recarga
 de configuración, salida normal, desconexión del helper y caída del proceso
 principal. Si el proceso principal desaparece durante la interacción, el helper
-restaura el modo 1 al perder su canal IPC. El helper y la app solo restauran si
-Hyprland sigue en el modo 3 de la anulación.
+restaura el modo 1 al perder su canal IPC. También lo hace al recibir `SIGTERM`:
+el cliente 1.6.1337 puede enviar esa señal y retirar inmediatamente los
+listeners del proceso anterior al reemplazar el helper, antes de lanzar el
+nuevo. El helper y la app solo restauran si Hyprland sigue en el modo 3 de la
+anulación.
 
 En Hyprland 0.56.2 anidado dentro de KWin virtual, la verificación con un
 puntero Wayland nativo confirmó Cancelar y Detener, el IPC original, el foco y
