@@ -66,7 +66,7 @@ del protocolo de teclado virtual y puede no funcionar en GNOME o KDE.
 | Pegado y resultado de insercion | ✅ Implementada | `wtype` y `wl-copy` en Wayland; XTest en X11; se emite `PasteOutcome`. Falta verificar el pegado real en aplicaciones. |
 | Pegado en terminales | ✅ Implementada | Usa Ctrl+Shift+V en terminales conocidos. Falta verificarlo por terminal. |
 | Sonidos de inicio y fin | ✅ Implementada | Eventos del helper comprobados con el cliente; respetan la preferencia de sonidos. |
-| Indicador flotante de dictado | ✅ Implementada | [Issue #8](https://github.com/torturado/whsprflow-arch/issues/8): en Hyprland 0.56.2 anidado dentro de KWin virtual, los clics nativos llegan a Cancelar y Detener en `input:follow_mouse=1` y `3`. En modo 1, el proceso principal cambia temporalmente a modo 3 mientras el puntero está sobre un control y vuelve a modo 1 al salir, ocultar el indicador, recargar la configuración o cerrar Flow. Un helper separado restaura el modo 1 si el proceso principal cae. La prueba conserva el foco de teclado, la selección y el widget enfocado del editor durante la pulsación y la liberación; `PasteText` llega a ese mismo editor inmediatamente después del clic. También comprueba el paso transparente de clics, los cambios en caliente 1↔3, el modo 2 sin captura, el cambio por hover entre dos apps, el ciclo de hide/show, la recarga y la recuperación tras cierre y caída. Usa un perfil desconectado y un fixture local; no valida una cuenta, una transcripción ni operaciones cloud. Otros modos y compositores no están verificados. |
+| Indicador flotante de dictado | ✅ Implementada | [Issue #8](https://github.com/torturado/whsprflow-arch/issues/8): en Hyprland 0.56.2 anidado dentro de KWin virtual, los clics nativos llegan a Cancelar y Detener en `input:follow_mouse=1` y `3`. En modo 1, el proceso principal cambia temporalmente a modo 3 mientras el puntero está sobre un control y vuelve a modo 1 al salir, ocultar el indicador, recargar la configuración o cerrar Flow. Una preparación de recuperación que vence mantiene los clics en paso y se reintenta mientras el indicador siga visible. Un helper separado restaura el modo 1 si el proceso principal cae. La prueba conserva el foco de teclado, la selección y el widget enfocado del editor durante la pulsación y la liberación; `PasteText` llega a ese mismo editor inmediatamente después del clic. También comprueba el paso transparente de clics, los cambios en caliente 1↔3, el modo 2 sin captura, el cambio por hover entre dos apps, el ciclo de hide/show, la recarga y la recuperación tras cierre y caída. Usa un perfil desconectado y un fixture local; no valida una cuenta, una transcripción ni operaciones cloud. Otros modos y compositores no están verificados. |
 | Cancelar con Esc y registrar el Undo de Polish desde otra app | ✅ Implementada | Esc cancela solo durante dictado activo o Polish/diff; Ctrl+Z llega a la ventana externa y el cliente marca solo el registro de Polish de la cuenta actual durante 40 s. El cliente oficial comprobó la cancelacion y el cambio del registro local con fixtures en X11; Ctrl+Z sintetico no genero eventos duplicados. Un portal D-Bus privado comprobo el reenvio de una activacion inactiva, la recursividad y la limpieza de binds. No se verifico una cuenta, una transcripcion/Polish cloud ni un compositor Wayland real; Flow no deshace texto arbitrario. |
 | Tecla Fn como atajo | ⬜ Pendiente | El firmware suele ocultarla a Linux. Se sustituyen los valores iniciales por Ctrl+Alt; no hay soporte general de Fn. |
 
@@ -287,8 +287,12 @@ namespaces del kernel.
 - El control por raton del indicador se ha probado en Hyprland 0.56.2, en una
   sesion privada anidada dentro de KWin virtual. En modo 1, el proceso cambia
   temporalmente el valor en memoria a 3 mientras el puntero permanece sobre un
-  control; vuelve a 1 al salir o cerrar el indicador. Otros modos y compositores
-  Wayland no estan verificados.
+  control; vuelve a 1 al salir o cerrar el indicador. Un cambio observable a
+  modo 2 durante esa anulacion se conserva. Si el usuario fija modo 3 mientras
+  la anulacion ya tiene ese mismo valor, solo se distingue cuando Hyprland emite
+  una recarga de configuracion; sin ese evento, el proceso no puede saber que el
+  valor 3 paso a ser una preferencia del usuario y puede restaurar 1 al salir.
+  Otros valores de `input:follow_mouse` y compositores Wayland no estan verificados.
 - La musica se puede pausar desde Ajustes > Experimental o silenciar desde
   Ajustes > Sistema mientras dictas. Las llamadas identificadas con rol de
   comunicacion no se silencian y el audio se restaura al terminar el dictado.
