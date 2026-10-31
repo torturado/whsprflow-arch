@@ -855,3 +855,62 @@ no usa esos parches ni B: instala A y adapta su bundle con `scripts/patch-bundle
   `DictationStart` y `DictationStop` de `handle()`; la antigua recomendación de
   parchear el main para emularlos queda obsoleta. Sigue abierto el silencio de otras
   sesiones de audio que se infiere del helper de Windows (los puntos 1 y 7 de §4.1).
+
+## 5. Entrada del indicador flotante en Hyprland
+
+La integración Linux del cliente 1.6.1337 controla la ventana `Status` desde
+`runtime/platform.cjs`. Mantiene la regla `no_focus` mientras el puntero está
+fuera de una región interactiva y habilita el hit test de Hyprland cuando Flow
+informa de los controles Cancelar o Detener.
+
+Hyprland 0.56.2 no aplica `no_follow_mouse` a la ruta de refoco de un clic en
+`input:follow_mouse=1`: al pulsar llama a `refocus()`. El modo 3 omite ese
+refoco. Por eso, cuando el usuario conserva el modo 1, el proceso principal
+prepara una restauración en el helper y cambia el valor de Hyprland en memoria
+a 3 mientras Flow informa que el puntero está sobre un control. Al salir de la
+región, el proceso activa primero `no_focus` y restaura el valor original. No
+escribe archivos de configuración. El modo 3 configurado por el usuario sigue
+funcionando directamente; los demás modos conservan el paso de clics y no
+habilitan controles.
+
+El proceso habilita los controles del modo 1 solo después de que el helper
+confirma que puede restaurar el modo ante una caída y mientras ese mismo helper
+sigue conectado y no ha comenzado su terminación. Una disponibilidad antigua
+no habilita los controles durante la sustitución del proceso. La petición lleva
+un ID y queda asociada al helper y a la ventana `Status` visible; una respuesta
+tardía, de un helper reemplazado o de una ventana que se ocultó se descarta. Si
+la preparación vence o falla, el indicador permanece en paso y la app reintenta
+con una pausa de un segundo. Solo puede haber una petición de preparación
+pendiente; su timeout y la pausa antes del siguiente intento comparten un único
+temporizador. Ocultar/cerrar el indicador, cambiar de modo, recargar la
+configuración, reemplazar/desconectar el helper o salir cancela la espera y
+limpia el estado de recuperación.
+Si IPC se cierra entre la comprobación del helper y el envío, la app invalida
+esa preparación y mantiene el indicador en paso hasta que el helper vigente la
+confirme de nuevo.
+
+Si la app observa un cambio externo a modo 2 mientras mantiene su anulación,
+libera la propiedad del valor y deja el modo 2 intacto. Una recarga de
+configuración también libera la anulación antes de leer el nuevo valor. Si el
+usuario vuelve a fijar el modo 3 mientras la app ya lo tiene temporalmente en
+3, ambos casos son indistinguibles por el valor actual; se detecta cuando
+Hyprland emite `configreloaded>>`, pero sin ese evento la limpieza puede
+restaurar el modo 1 anterior.
+
+La ruta de restauración también cubre hide/show, cierre de la ventana, recarga
+de configuración, salida normal, desconexión del helper y caída del proceso
+principal. Si el proceso principal desaparece durante la interacción, el helper
+restaura el modo 1 al perder su canal IPC. También lo hace al recibir `SIGTERM`:
+el cliente 1.6.1337 puede enviar esa señal y retirar inmediatamente los
+listeners del proceso anterior al reemplazar el helper, antes de lanzar el
+nuevo. El helper y la app solo restauran si Hyprland sigue en el modo 3 de la
+anulación.
+
+En Hyprland 0.56.2 anidado dentro de KWin virtual, la verificación con un
+puntero Wayland nativo confirmó Cancelar y Detener, el IPC original, el foco y
+la selección de un editor externo durante pulsación y liberación, el pegado
+inmediato mediante `PasteText`, el hover entre dos aplicaciones, el cambio en
+caliente 1↔3, el paso de clics transparentes y el modo 2 sin captura. La misma
+sesión comprobó resize/move, hide/show, recarga y restauración tras salida y
+caída. Otros compositores y los demás valores de `input:follow_mouse` no se han
+verificado.

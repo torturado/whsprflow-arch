@@ -1942,6 +1942,17 @@ function install(integration) {
     let statusCursorPollFailed = false;
     let statusMouseIgnored = true;
     let statusPointerInputSupported = false;
+    let statusPointerFollowMouseMode = null;
+    let statusPointerInputModeGeneration = 0;
+    let statusPointerFollowMouseOverride = null;
+    let statusPointerRecoveryRequestId = 0;
+    let statusPointerRecoveryPending = null;
+    let statusPointerRecoveryReady = false;
+    let statusPointerRecoveryAttempted = false;
+    let statusPointerRecoveryTimer = null;
+    let statusPointerRecoveryWindow = null;
+    let statusPointerRecoveryFailureReported = false;
+    let statusPointerRecoveryChild = null;
     let statusPointerInteractive = false;
     let statusPointerApplied = null;
     let statusPointerClientAddress = null;
@@ -2022,8 +2033,282 @@ function install(integration) {
       statusCompositorBoundsRefresh = refresh;
       return refresh;
     };
+    const readStatusPointerFollowMouseMode = () => {
+      const option = JSON.parse(
+        execFileSync("hyprctl", ["-j", "getoption", "input:follow_mouse"], {
+          encoding: "utf8",
+          timeout: 1000,
+        }),
+      );
+      if (!Number.isInteger(option.int))
+        throw new Error("Hyprland returned an invalid follow_mouse mode");
+      return option.int;
+    };
+    const statusPointerRecoverySendFailed = (child, message) => {
+      if (helper !== child || statusPointerRecoveryChild !== child) return;
+      if (
+        message.type === "status-pointer-follow-mouse-prepare" &&
+        statusPointerRecoveryPending !== message.requestId
+      )
+        return;
+      if (statusPointerRecoveryTimer)
+        clearTimeout(statusPointerRecoveryTimer);
+      statusPointerRecoveryTimer = null;
+      statusPointerRecoveryReady = false;
+      statusPointerRecoveryPending = null;
+      statusPointerRecoveryAttempted = false;
+      statusPointerApplied = null;
+      if (message.type === "status-pointer-follow-mouse-prepare") {
+        reportStatusPointerRecoveryUnavailable();
+        scheduleStatusPointerRecoveryRetry(
+          statusPointerRecoveryWindow,
+          child,
+        );
+        return;
+      }
+      if (
+        message.type !== "status-pointer-follow-mouse-activate" &&
+        statusPointerFollowMouseOverride === null
+      )
+        return;
+      statusPointerInputSupported = false;
+      statusPointerInteractive = false;
+      const window = statusWindow;
+      if (
+        window &&
+        !window.isDestroyed() &&
+        window.isVisible()
+      )
+        applyStatusPointerRouting(window, false);
+    };
+    const sendStatusPointerRecoveryMessage = (message) => {
+      const child = statusPointerRecoveryChild;
+      let sent = false;
+      if (helper === child && child?.connected && child.killed !== true) {
+        try {
+          sent =
+            child.send(message, (error) => {
+              if (error) statusPointerRecoverySendFailed(child, message);
+            }) !== false;
+        } catch (error) {
+          if (
+            error?.code !== "EPIPE" &&
+            error?.code !== "ERR_IPC_CHANNEL_CLOSED"
+          )
+            throw error;
+        }
+      }
+      if (sent) return true;
+      statusPointerRecoveryReady = false;
+      statusPointerRecoveryPending = null;
+      statusPointerRecoveryAttempted = false;
+      statusPointerApplied = null;
+      return false;
+    };
+    const clearStatusPointerRecovery = () => {
+      if (statusPointerRecoveryTimer)
+        clearTimeout(statusPointerRecoveryTimer);
+      statusPointerRecoveryTimer = null;
+      statusPointerRecoveryPending = null;
+      statusPointerRecoveryReady = false;
+      statusPointerRecoveryAttempted = false;
+      statusPointerRecoveryWindow = null;
+      statusPointerRecoveryFailureReported = false;
+      sendStatusPointerRecoveryMessage({
+        type: "status-pointer-follow-mouse-clear",
+      });
+    };
+    const reportStatusPointerRecoveryUnavailable = () => {
+      if (statusPointerRecoveryFailureReported) return;
+      statusPointerRecoveryFailureReported = true;
+      console.error(
+        "Hyprland status controls remain pass-through because crash recovery was not ready",
+      );
+    };
+    // Let the helper's own one-second hyprctl timeout finish before retrying.
+    const scheduleStatusPointerRecoveryRetry = (window, child) => {
+      if (statusPointerRecoveryTimer)
+        clearTimeout(statusPointerRecoveryTimer);
+      const timer = setTimeout(() => {
+        if (statusPointerRecoveryTimer !== timer) return;
+        statusPointerRecoveryTimer = null;
+        if (
+          statusPointerRecoveryChild !== child ||
+          helper !== child ||
+          !child.connected ||
+          child.killed === true ||
+          statusPointerRecoveryWindow !== window ||
+          statusWindow !== window ||
+          window.isDestroyed() ||
+          !window.isVisible() ||
+          statusPointerFollowMouseMode !== 1 ||
+          statusPointerRecoveryPending !== null ||
+          statusPointerRecoveryReady
+        )
+          return;
+        statusPointerRecoveryAttempted = false;
+        requestStatusPointerRecovery();
+      }, 1000);
+      statusPointerRecoveryTimer = timer;
+      timer.unref?.();
+    };
+    const requestStatusPointerRecovery = () => {
+      const window = statusWindow;
+      const child = statusPointerRecoveryChild;
+      if (
+        !window ||
+        window.isDestroyed() ||
+        !window.isVisible() ||
+        !child ||
+        helper !== child ||
+        !child.connected ||
+        child.killed === true ||
+        statusPointerRecoveryReady ||
+        statusPointerRecoveryPending !== null ||
+        statusPointerRecoveryAttempted
+      )
+        return;
+      const requestId = ++statusPointerRecoveryRequestId;
+      statusPointerRecoveryPending = requestId;
+      statusPointerRecoveryAttempted = true;
+      statusPointerRecoveryWindow = window;
+      if (!sendStatusPointerRecoveryMessage({
+        type: "status-pointer-follow-mouse-prepare",
+        requestId,
+        originalMode: 1,
+      })) {
+        reportStatusPointerRecoveryUnavailable();
+        scheduleStatusPointerRecoveryRetry(window, child);
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (
+          statusPointerRecoveryTimer !== timer ||
+          statusPointerRecoveryPending !== requestId
+        )
+          return;
+        statusPointerRecoveryPending = null;
+        statusPointerRecoveryTimer = null;
+        if (
+          statusPointerRecoveryChild === child &&
+          helper === child &&
+          child.connected &&
+          statusPointerRecoveryWindow === window &&
+          statusWindow === window &&
+          !window.isDestroyed() &&
+          window.isVisible() &&
+          statusPointerFollowMouseMode === 1
+        ) {
+          reportStatusPointerRecoveryUnavailable();
+          scheduleStatusPointerRecoveryRetry(window, child);
+        } else {
+          statusPointerRecoveryAttempted = false;
+        }
+      }, 1000);
+      statusPointerRecoveryTimer = timer;
+      timer.unref?.();
+    };
+    const setStatusPointerInputSupported = (supported) => {
+      const changed = statusPointerInputSupported !== supported;
+      if (changed) {
+        statusPointerInputSupported = supported;
+        statusPointerApplied = null;
+      }
+      if (
+        statusWindow &&
+        reportedStatusPointerInputSupported !== statusPointerInputSupported
+      ) {
+        reportedStatusPointerInputSupported = statusPointerInputSupported;
+        console.info(
+          `Hyprland status indicator mouse controls ${statusPointerInputSupported ? "available for input:follow_mouse=1 and 3" : "disabled for this input:follow_mouse mode"}`,
+        );
+      }
+      return changed;
+    };
+    const statusPointerRecoveryAvailable = () =>
+      statusPointerRecoveryReady &&
+      statusPointerRecoveryChild?.connected === true &&
+      statusPointerRecoveryChild.killed !== true &&
+      helper === statusPointerRecoveryChild;
+    const trackStatusPointerInputMode = (actualMode) => {
+      statusPointerInputModeGeneration += 1;
+      if (!Number.isInteger(actualMode))
+        return setStatusPointerInputSupported(false);
+
+      let mode = actualMode;
+      let overrideReleased = false;
+      if (statusPointerFollowMouseOverride !== null) {
+        if (actualMode === 3) mode = statusPointerFollowMouseOverride;
+        else {
+          // An observed mode change away from the temporary value belongs to
+          // the user; stop claiming ownership so teardown cannot overwrite it.
+          statusPointerFollowMouseOverride = null;
+          statusPointerApplied = null;
+          overrideReleased = true;
+        }
+      }
+      const modeChanged = statusPointerFollowMouseMode !== mode;
+      if (modeChanged) {
+        statusPointerFollowMouseMode = mode;
+        statusPointerApplied = null;
+      }
+      if (mode === 1) requestStatusPointerRecovery();
+      else if (
+        statusPointerRecoveryReady ||
+        statusPointerRecoveryPending !== null ||
+        statusPointerRecoveryAttempted ||
+        statusPointerRecoveryTimer !== null
+      )
+        clearStatusPointerRecovery();
+      const supported =
+        mode === 3 || (mode === 1 && statusPointerRecoveryAvailable());
+      return (
+        setStatusPointerInputSupported(supported) ||
+        modeChanged ||
+        overrideReleased
+      );
+    };
+    const restoreStatusPointerFollowMouseOverride = () => {
+      statusPointerInputModeGeneration += 1;
+      const originalMode = statusPointerFollowMouseOverride;
+      if (originalMode === null) {
+        sendStatusPointerRecoveryMessage({
+          type: "status-pointer-follow-mouse-clear",
+        });
+        return true;
+      }
+      try {
+        const actualMode = readStatusPointerFollowMouseMode();
+        if (actualMode === 3) {
+          const output = execFileSync(
+            "hyprctl",
+            [
+              "eval",
+              `if hl.get_config("input:follow_mouse") == 3 then hl.config({input={follow_mouse=${originalMode}}}) end`,
+            ],
+            { encoding: "utf8", timeout: 1000 },
+          );
+          if (!output.startsWith("ok")) throw new Error(output.trim());
+        }
+        const restoredMode = readStatusPointerFollowMouseMode();
+        if (restoredMode === 3) return false;
+        statusPointerFollowMouseOverride = null;
+        sendStatusPointerRecoveryMessage({
+          type: "status-pointer-follow-mouse-clear",
+        });
+        statusPointerFollowMouseMode = restoredMode;
+        statusPointerApplied = null;
+        return true;
+      } catch (error) {
+        console.error(
+          `Hyprland status follow_mouse restoration failed: ${error.message}`,
+        );
+        return false;
+      }
+    };
     const refreshStatusPointerInputSupport = async (window, generation) => {
-      let supported = false;
+      const modeGeneration = statusPointerInputModeGeneration;
+      let actualMode = null;
       try {
         const { stdout } = await execute(
           "hyprctl",
@@ -2031,18 +2316,31 @@ function install(integration) {
           { timeout: 1000 },
         );
         const option = JSON.parse(stdout);
-        supported = option.int === 3 && statusPointerWindowAvailable(window);
+        if (Number.isInteger(option.int)) actualMode = option.int;
       } catch {
-        supported = false;
+        actualMode = null;
       }
       if (
         statusCursorPollGeneration !== generation ||
         statusCursorPollWindow !== window ||
         window.isDestroyed() ||
         !window.isVisible() ||
-        !setStatusPointerInputSupported(supported)
+        statusPointerInputModeGeneration !== modeGeneration
       )
         return;
+      // A getoption process can complete after our synchronous mode switch.
+      // While we own the mode-3 override, verify an apparent mode-1 result
+      // before it can clear that ownership.
+      if (statusPointerFollowMouseOverride !== null && actualMode === 1) {
+        try {
+          actualMode = readStatusPointerFollowMouseMode();
+        } catch {
+          actualMode = null;
+        }
+      }
+      if (statusPointerInputModeGeneration !== modeGeneration) return;
+      const modeChanged = trackStatusPointerInputMode(actualMode);
+      if (!modeChanged) return;
       const interactive = statusPointerShouldBeInteractive();
       statusPointerInteractive = interactive;
       if (!applyStatusPointerRouting(window, interactive))
@@ -2099,49 +2397,30 @@ function install(integration) {
     // Registered synchronously so the rule exists before the overlay maps.
     // Hyprland hit-tests the status window's rectangle. Keep it out of that
     // hit-test until Flow's alpha catch-rect poll marks a control interactive.
-    const supportsStatusPointerInput = () => {
-      try {
-        const option = JSON.parse(
-          execFileSync("hyprctl", ["-j", "getoption", "input:follow_mouse"], {
-            encoding: "utf8",
-            timeout: 1000,
-          }),
-        );
-        return option.int === 3;
-      } catch {
-        return false;
-      }
-    };
     const statusPointerWindowAvailable = (window) =>
       hyprlandWayland &&
       Boolean(window) &&
       statusWindow === window &&
       !window.isDestroyed() &&
       !window.isFocusable();
+    const supportsStatusPointerInput = () => {
+      try {
+        trackStatusPointerInputMode(readStatusPointerFollowMouseMode());
+        return statusPointerInputSupported;
+      } catch {
+        trackStatusPointerInputMode(null);
+        return false;
+      }
+    };
     const canUseStatusPointerInput = () =>
       statusPointerWindowAvailable(statusWindow) &&
       supportsStatusPointerInput();
     const statusPointerShouldBeInteractive = () =>
       statusPointerInputSupported &&
+      (statusPointerFollowMouseMode !== 1 ||
+        statusPointerRecoveryAvailable()) &&
       !statusMouseIgnored &&
       integration.getState().systemState === "active";
-    const setStatusPointerInputSupported = (supported) => {
-      const changed = statusPointerInputSupported !== supported;
-      if (changed) {
-        statusPointerInputSupported = supported;
-        statusPointerApplied = null;
-      }
-      if (
-        statusWindow &&
-        reportedStatusPointerInputSupported !== statusPointerInputSupported
-      ) {
-        reportedStatusPointerInputSupported = statusPointerInputSupported;
-        console.info(
-          `Hyprland status indicator mouse controls ${statusPointerInputSupported ? "available with input:follow_mouse=3" : "disabled; input:follow_mouse=3 is required on Wayland"}`,
-        );
-      }
-      return changed;
-    };
     const configureStatusRule = () => {
       const supported = Boolean(canUseStatusPointerInput());
       setStatusPointerInputSupported(supported);
@@ -2151,7 +2430,7 @@ function install(integration) {
           "hyprctl",
           [
             "eval",
-            `hl.window_rule({name="wispr_flow_status",match={class="^${appId}$",title="^(${statusTitles.join("|")})$"},float=true,pin=true,no_focus=true,no_shortcuts_inhibit=true,no_blur=true,no_shadow=true,no_dim=true,no_anim=true,decorate=false,border_size=0,rounding=0})`,
+            `hl.window_rule({name="wispr_flow_status",match={class="^${appId}$",title="^(${statusTitles.join("|")})$"},float=true,pin=true,no_focus=true,no_follow_mouse=true,no_shortcuts_inhibit=true,no_blur=true,no_shadow=true,no_dim=true,no_anim=true,decorate=false,border_size=0,rounding=0})`,
           ],
           { encoding: "utf8", timeout: 1000 },
         );
@@ -2160,11 +2439,76 @@ function install(integration) {
         console.error(`Hyprland status rule failed: ${error.message}`);
       }
     };
+    const statusPointerRecoveryUnavailable = (child) => {
+      if (statusPointerRecoveryChild !== child) return;
+      statusPointerRecoveryChild = null;
+      clearStatusPointerRecovery();
+      restoreStatusPointerFollowMouseOverride();
+      try {
+        trackStatusPointerInputMode(readStatusPointerFollowMouseMode());
+      } catch {
+        trackStatusPointerInputMode(null);
+      }
+      const interactive = statusPointerShouldBeInteractive();
+      statusPointerInteractive = interactive;
+      if (
+        statusWindow &&
+        !statusWindow.isDestroyed() &&
+        statusWindow.isVisible() &&
+        !applyStatusPointerRouting(statusWindow, interactive)
+      )
+        placeStatusWindow();
+    };
+    app.on("wispr-linux-helper-created", (child) => {
+      statusPointerRecoveryChild = child;
+      clearStatusPointerRecovery();
+      statusPointerApplied = null;
+      child.on("message", (message) => {
+        if (
+          message.type !== "status-pointer-follow-mouse-prepared" ||
+          message.requestId !== statusPointerRecoveryPending ||
+          statusPointerRecoveryChild !== child ||
+          helper !== child ||
+          statusPointerRecoveryWindow !== statusWindow ||
+          !statusWindow ||
+          statusWindow.isDestroyed() ||
+          !statusWindow.isVisible()
+        )
+          return;
+        if (statusPointerRecoveryTimer)
+          clearTimeout(statusPointerRecoveryTimer);
+        statusPointerRecoveryTimer = null;
+        statusPointerRecoveryPending = null;
+        statusPointerRecoveryReady = message.ready === true;
+        if (statusPointerRecoveryReady) {
+          statusPointerRecoveryAttempted = false;
+          statusPointerRecoveryFailureReported = false;
+          void refreshStatusPointerInputSupport(
+            statusPointerRecoveryWindow,
+            statusCursorPollGeneration,
+          );
+        } else {
+          reportStatusPointerRecoveryUnavailable();
+          scheduleStatusPointerRecoveryRetry(statusPointerRecoveryWindow, child);
+        }
+      });
+      child.once("disconnect", () =>
+        statusPointerRecoveryUnavailable(child),
+      );
+      child.once("close", () => statusPointerRecoveryUnavailable(child));
+      if (statusPointerFollowMouseMode === 1) requestStatusPointerRecovery();
+    });
+    const cleanupStatusPointerRecovery = () => {
+      if (restoreStatusPointerFollowMouseOverride())
+        clearStatusPointerRecovery();
+    };
+    app.once("before-quit", cleanupStatusPointerRecovery);
+    app.once("will-quit", cleanupStatusPointerRecovery);
+    process.once("exit", cleanupStatusPointerRecovery);
     const applyStatusPointerRouting = (window, interactive) => {
       const address = statusPointerClientAddress;
       if (
         !hyprlandWayland ||
-        (interactive && !statusPointerInputSupported) ||
         !address ||
         statusWindow !== window ||
         window.isDestroyed() ||
@@ -2172,20 +2516,91 @@ function install(integration) {
       )
         return false;
 
+      if (interactive) {
+        try {
+          trackStatusPointerInputMode(readStatusPointerFollowMouseMode());
+        } catch {
+          trackStatusPointerInputMode(null);
+        }
+        if (!statusPointerInputSupported) return false;
+      }
+
+      const useSeparatePointerMode =
+        interactive && statusPointerFollowMouseMode === 1;
+      if (useSeparatePointerMode && !statusPointerRecoveryAvailable())
+        return false;
+      if (
+        useSeparatePointerMode ||
+        (!interactive && statusPointerFollowMouseOverride !== null)
+      )
+        statusPointerInputModeGeneration += 1;
+      if (useSeparatePointerMode && statusPointerFollowMouseOverride === null) {
+        // Hyprland's mode 1 refocuses on a press, even for no_follow_mouse
+        // windows. Arm the helper before temporarily switching this control
+        // interaction to mode 3 so a main-process crash can restore mode 1.
+        statusPointerFollowMouseOverride = 1;
+        if (
+          !sendStatusPointerRecoveryMessage({
+            type: "status-pointer-follow-mouse-activate",
+          })
+        ) {
+          statusPointerFollowMouseOverride = null;
+          statusPointerInputSupported = false;
+          statusPointerInteractive = false;
+          return applyStatusPointerRouting(window, false);
+        }
+      }
+
       const target = `window="address:${address}"`;
-      const action = [
-        `hl.dispatch(hl.dsp.window.set_prop({prop="no_focus",value="${interactive ? "0" : "1"}",${target}}))`,
-        // Query and refresh in the same compositor turn so movement between
-        // the renderer's alpha poll and this transition cannot leave the old
-        // surface as the pointer target.
-        "hl.dispatch(hl.dsp.cursor.move(hl.get_cursor_pos()))",
-      ].join(";");
+      const actions = [];
+      if (useSeparatePointerMode) {
+        actions.push(
+          'if hl.get_config("input:follow_mouse") == 1 then hl.config({input={follow_mouse=3}}) end',
+          `if hl.get_config("input:follow_mouse") == 3 then hl.dispatch(hl.dsp.window.set_prop({prop="no_focus",value="0",${target}})) end`,
+        );
+      } else {
+        actions.push(
+          `hl.dispatch(hl.dsp.window.set_prop({prop="no_focus",value="${interactive ? "0" : "1"}",${target}}))`,
+        );
+      }
+      if (!interactive && statusPointerFollowMouseOverride !== null)
+        actions.push(
+          `if hl.get_config("input:follow_mouse") == 3 then hl.config({input={follow_mouse=${statusPointerFollowMouseOverride}}}) end`,
+        );
+      // Query and refresh in the same compositor turn so movement between
+      // Flow's alpha poll and this transition cannot leave the old surface as
+      // the pointer target. Mode 1 is restored only after no_focus is active.
+      actions.push("hl.dispatch(hl.dsp.cursor.move(hl.get_cursor_pos()))");
       try {
-        const output = execFileSync("hyprctl", ["eval", action], {
+        const output = execFileSync("hyprctl", ["eval", actions.join(";")], {
           encoding: "utf8",
           timeout: 1000,
         });
         if (!output.startsWith("ok")) throw new Error(output.trim());
+        if (useSeparatePointerMode) {
+          if (readStatusPointerFollowMouseMode() !== 3) {
+            statusPointerFollowMouseOverride = null;
+            sendStatusPointerRecoveryMessage({
+              type: "status-pointer-follow-mouse-clear",
+            });
+            statusPointerApplied = null;
+            return false;
+          }
+        } else if (
+          !interactive &&
+          statusPointerFollowMouseOverride !== null
+        ) {
+          const restoredMode = readStatusPointerFollowMouseMode();
+          if (restoredMode === 3) {
+            statusPointerApplied = null;
+            return false;
+          }
+          statusPointerFollowMouseOverride = null;
+          sendStatusPointerRecoveryMessage({
+            type: "status-pointer-follow-mouse-clear",
+          });
+          statusPointerFollowMouseMode = restoredMode;
+        }
         statusPointerApplied = interactive;
         if (reportedStatusPointerInteractive !== interactive) {
           reportedStatusPointerInteractive = interactive;
@@ -2195,6 +2610,9 @@ function install(integration) {
         }
         return true;
       } catch (error) {
+        statusPointerApplied = null;
+        if (useSeparatePointerMode)
+          restoreStatusPointerFollowMouseOverride();
         console.error(`Hyprland status pointer routing failed: ${error.message}`);
         return false;
       }
@@ -2382,6 +2800,8 @@ function install(integration) {
         statusMouseIgnored = true;
         statusPointerInteractive = false;
         statusPointerApplied = null;
+        if (restoreStatusPointerFollowMouseOverride())
+          clearStatusPointerRecovery();
       });
       window.on("show", () => {
         invalidateStatusCompositorBounds();
@@ -2391,6 +2811,8 @@ function install(integration) {
       if (window.isVisible()) startStatusCursorPolling(window);
       window.on("closed", () => {
         if (statusWindow !== window) return;
+        if (restoreStatusPointerFollowMouseOverride())
+          clearStatusPointerRecovery();
         stopStatusCursorPolling();
         statusWindow = null;
         statusBounds = null;
@@ -2414,6 +2836,13 @@ function install(integration) {
       if (/^(openwindow|changefloatingmode|pin)>>/.test(line))
         placeStatusWindow();
       if (line.startsWith("configreloaded>>")) {
+        statusPointerInputModeGeneration += 1;
+        clearStatusPointerRecovery();
+        if (statusPointerFollowMouseOverride !== null) {
+          statusPointerFollowMouseOverride = null;
+        }
+        statusPointerFollowMouseMode = null;
+        statusPointerApplied = null;
         configureStatusRule();
         placeStatusWindow();
         regularShortcutSignature = "";
