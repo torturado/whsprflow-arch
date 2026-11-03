@@ -11,6 +11,15 @@
 
 #define MAX_TREE_NODES 500
 #define MAX_TREE_DEPTH 40
+#define MAX_FOCUSED_MATCHES 8
+#define CALL_TIMEOUT_MS 75
+#define COLLECTION_TIMEOUT_MS 200
+#define MAX_FLATTEN_NODES 100
+#define MAX_FLATTEN_DEPTH 20
+#define MAX_FLATTEN_CHARS 20000
+#define EMBEDDED_OBJECT_CHARACTER 0xFFFC
+#define TEXT_RETRY_ATTEMPTS 5
+#define TEXT_RETRY_DELAY_MS 10
 #define MAX_CONTEXT_CHARS 500
 #define MAX_SELECTION_CHARS 10000
 #define MAX_SENSITIVE_ATTRIBUTES 64
@@ -565,7 +574,145 @@ static void print_url(const gchar *url) {
 	fputs("}\n", stdout);
 }
 
-static AtspiText *find_focused_text(AtspiAccessible *application,
+typedef enum {
+	FOCUSED_TEXT_NONE,
+	FOCUSED_TEXT_FOUND,
+	FOCUSED_TEXT_SENSITIVE,
+} FocusedTextMatch;
+
+/* On FOUND, *text holds a new reference to the focused field's text. */
+static FocusedTextMatch match_focused_text(AtspiAccessible *accessible,
+		gboolean require_editable, gboolean require_selection, AtspiText **text) {
+	AtspiStateSet *states = atspi_accessible_get_state_set(accessible);
+	gboolean focused = state_contains(states, ATSPI_STATE_FOCUSED);
+	gboolean editable = state_contains(states, ATSPI_STATE_EDITABLE);
+	if (states != NULL) g_object_unref(states);
+	if (!focused || (require_editable && !editable) ||
+		!atspi_accessible_is_text(accessible)) return FOCUSED_TEXT_NONE;
+	if (is_sensitive_field(accessible)) return FOCUSED_TEXT_SENSITIVE;
+
+	AtspiText *candidate = atspi_accessible_get_text_iface(accessible);
+	if (candidate == NULL) return FOCUSED_TEXT_NONE;
+	if (require_selection) {
+		GError *error = NULL;
+		gint selections = atspi_text_get_n_selections(candidate, &error);
+		if (error != NULL || selections <= 0) {
+			clear_error(&error);
+			g_object_unref(candidate);
+			return FOCUSED_TEXT_NONE;
+		}
+	}
+	*text = candidate;
+	return FOCUSED_TEXT_FOUND;
+}
+
+/*
+ * ATK-based toolkits (Chromium, Electron, Firefox and GTK3) implement the
+ * Collection interface and search their own tree in one call, so a focused
+ * field deep inside a long page or chat is still found. Returns FALSE when a
+ * window cannot answer or reports no focused field, so the caller walks the
+ * tree: Qt advertises Collection but searches only below the window, which
+ * misses a top-level field. Several focused fields are resolved by the active
+ * window, or the result is empty.
+ */
+static gboolean find_focused_text_by_collection(AtspiAccessible *application,
+		gboolean require_editable, gboolean require_selection,
+		gboolean *password_focused, AtspiAccessible **target_accessible,
+		AtspiText **found) {
+	GError *error = NULL;
+	gint windows = atspi_accessible_get_child_count(application, &error);
+	if (error != NULL || windows <= 0) {
+		clear_error(&error);
+		return FALSE;
+	}
+	if (windows > 128) windows = 128;
+
+	AtspiStateSet *focused_state = atspi_state_set_new(NULL);
+	atspi_state_set_add(focused_state, ATSPI_STATE_FOCUSED);
+	AtspiMatchRule *rule = atspi_match_rule_new(focused_state,
+		ATSPI_Collection_MATCH_ALL, NULL, ATSPI_Collection_MATCH_NONE,
+		NULL, ATSPI_Collection_MATCH_NONE, NULL, ATSPI_Collection_MATCH_NONE,
+		FALSE);
+	g_object_unref(focused_state);
+
+	gboolean supported = TRUE;
+	gboolean sensitive = FALSE;
+	gint candidates = 0;
+	gint active_candidates = 0;
+	AtspiText *candidate_text = NULL;
+	AtspiAccessible *candidate_accessible = NULL;
+	gboolean candidate_active = FALSE;
+	for (gint index = 0; index < windows && supported && !sensitive; index++) {
+		AtspiAccessible *window =
+			atspi_accessible_get_child_at_index(application, index, &error);
+		if (error != NULL || window == NULL) {
+			clear_error(&error);
+			supported = FALSE;
+			break;
+		}
+		AtspiCollection *collection = atspi_accessible_get_collection_iface(window);
+		GArray *matches = NULL;
+		if (collection != NULL) {
+			// The search is one call that walks the whole tree inside the app.
+			atspi_set_timeout(COLLECTION_TIMEOUT_MS, COLLECTION_TIMEOUT_MS);
+			matches = atspi_collection_get_matches(collection, rule,
+				ATSPI_Collection_SORT_ORDER_CANONICAL, MAX_FOCUSED_MATCHES, TRUE,
+				&error);
+			atspi_set_timeout(CALL_TIMEOUT_MS, CALL_TIMEOUT_MS);
+			g_object_unref(collection);
+		}
+		if (collection == NULL || error != NULL || matches == NULL) {
+			clear_error(&error);
+			if (matches != NULL) g_array_free(matches, TRUE);
+			g_object_unref(window);
+			supported = FALSE;
+			break;
+		}
+		AtspiStateSet *window_states = atspi_accessible_get_state_set(window);
+		gboolean active = state_contains(window_states, ATSPI_STATE_ACTIVE);
+		if (window_states != NULL) g_object_unref(window_states);
+		for (guint match_index = 0; match_index < matches->len; match_index++) {
+			AtspiAccessible *match =
+				g_array_index(matches, AtspiAccessible *, match_index);
+			AtspiText *text = NULL;
+			FocusedTextMatch result = sensitive ? FOCUSED_TEXT_NONE :
+				match_focused_text(match, require_editable, require_selection, &text);
+			if (result == FOCUSED_TEXT_SENSITIVE) sensitive = TRUE;
+			if (result == FOCUSED_TEXT_FOUND) {
+				candidates++;
+				if (active) active_candidates++;
+				if (candidate_text == NULL || (active && !candidate_active)) {
+					if (candidate_text != NULL) g_object_unref(candidate_text);
+					if (candidate_accessible != NULL) g_object_unref(candidate_accessible);
+					candidate_text = text;
+					candidate_accessible = g_object_ref(match);
+					candidate_active = active;
+				} else {
+					g_object_unref(text);
+				}
+			}
+			g_object_unref(match);
+		}
+		g_array_free(matches, TRUE);
+		g_object_unref(window);
+	}
+	g_object_unref(rule);
+
+	gboolean unique = candidates == 1 || active_candidates == 1;
+	if (supported && !sensitive && unique) {
+		*found = candidate_text;
+		if (target_accessible != NULL) *target_accessible = candidate_accessible;
+		else g_object_unref(candidate_accessible);
+		candidate_text = NULL;
+		candidate_accessible = NULL;
+	}
+	if (candidate_text != NULL) g_object_unref(candidate_text);
+	if (candidate_accessible != NULL) g_object_unref(candidate_accessible);
+	if (supported && sensitive) *password_focused = TRUE;
+	return supported && (sensitive || candidates > 0);
+}
+
+static AtspiText *find_focused_text_in_tree(AtspiAccessible *application,
 		gboolean require_editable, gboolean require_selection,
 		gboolean *password_focused, AtspiAccessible **target_accessible) {
 	GQueue queue = G_QUEUE_INIT;
@@ -579,38 +726,15 @@ static AtspiText *find_focused_text(AtspiAccessible *application,
 	while (!g_queue_is_empty(&queue) && visited < MAX_TREE_NODES) {
 		SearchNode *node = g_queue_pop_head(&queue);
 		visited++;
-		AtspiStateSet *states = atspi_accessible_get_state_set(node->accessible);
-		gboolean focused = states != NULL &&
-			atspi_state_set_contains(states, ATSPI_STATE_FOCUSED);
-		gboolean editable = states != NULL &&
-			atspi_state_set_contains(states, ATSPI_STATE_EDITABLE);
-		if (states != NULL) g_object_unref(states);
-
-		if (focused && (!require_editable || editable) &&
-			atspi_accessible_is_text(node->accessible)) {
-			if (is_sensitive_field(node->accessible)) {
-				*password_focused = TRUE;
-				g_object_unref(node->accessible);
-				g_free(node);
-				break;
-			}
-			AtspiText *text = atspi_accessible_get_text_iface(node->accessible);
-			if (text != NULL) {
-				gint selections = require_selection
-					? atspi_text_get_n_selections(text, &error)
-					: 0;
-				if (error == NULL && (!require_selection || selections > 0)) {
-					found = g_object_ref(text);
-					if (target_accessible != NULL)
-						*target_accessible = g_object_ref(node->accessible);
-					g_object_unref(text);
-					g_object_unref(node->accessible);
-					g_free(node);
-					break;
-				}
-				clear_error(&error);
-				g_object_unref(text);
-			}
+		FocusedTextMatch match = match_focused_text(node->accessible,
+			require_editable, require_selection, &found);
+		if (match == FOCUSED_TEXT_SENSITIVE) *password_focused = TRUE;
+		if (match != FOCUSED_TEXT_NONE) {
+			if (match == FOCUSED_TEXT_FOUND && target_accessible != NULL)
+				*target_accessible = g_object_ref(node->accessible);
+			g_object_unref(node->accessible);
+			g_free(node);
+			break;
 		}
 
 		if (node->depth < MAX_TREE_DEPTH) {
@@ -644,6 +768,17 @@ static AtspiText *find_focused_text(AtspiAccessible *application,
 		g_free(node);
 	}
 	return found;
+}
+
+static AtspiText *find_focused_text(AtspiAccessible *application,
+		gboolean require_editable, gboolean require_selection,
+		gboolean *password_focused, AtspiAccessible **target_accessible) {
+	AtspiText *found = NULL;
+	if (find_focused_text_by_collection(application, require_editable,
+		require_selection, password_focused, target_accessible, &found))
+		return found;
+	return find_focused_text_in_tree(application, require_editable,
+		require_selection, password_focused, target_accessible);
 }
 
 static gchar *read_text(AtspiText *text, gint start, gint end, GError **error) {
@@ -955,18 +1090,271 @@ static void print_selection(const gchar *selected) {
 	fputs("}\n", stdout);
 }
 
+/*
+ * Toolkits may answer for selection 0 even when there is none; Chromium
+ * returns 0..0, which would move the caret to the start of the field.
+ */
+static AtspiRange *read_selection(AtspiText *text) {
+	GError *error = NULL;
+	gint selections = atspi_text_get_n_selections(text, &error);
+	if (error != NULL || selections <= 0) {
+		clear_error(&error);
+		return NULL;
+	}
+	AtspiRange *selection = atspi_text_get_selection(text, 0, &error);
+	if (error != NULL || selection == NULL ||
+		selection->end_offset <= selection->start_offset) {
+		clear_error(&error);
+		g_free(selection);
+		return NULL;
+	}
+	return selection;
+}
+
+typedef struct {
+	GString *text;
+	glong length;
+	gunichar last;
+	gint nodes;
+	gboolean pending_break;
+	gboolean failed;
+} FlatText;
+
+typedef struct {
+	glong caret;
+	glong selection_start;
+	glong selection_end;
+} FlatPositions;
+
+static gboolean is_block_role(AtspiAccessible *accessible) {
+	GError *error = NULL;
+	AtspiRole role = atspi_accessible_get_role(accessible, &error);
+	if (error != NULL) {
+		clear_error(&error);
+		return FALSE;
+	}
+	switch (role) {
+		case ATSPI_ROLE_BLOCK_QUOTE:
+		case ATSPI_ROLE_HEADING:
+		case ATSPI_ROLE_LIST:
+		case ATSPI_ROLE_LIST_ITEM:
+		case ATSPI_ROLE_PANEL:
+		case ATSPI_ROLE_PARAGRAPH:
+		case ATSPI_ROLE_SECTION:
+			return TRUE;
+		default:
+			return FALSE;
+	}
+}
+
+static void flat_break(FlatText *flat) {
+	flat->pending_break = FALSE;
+	if (flat->length == 0 || flat->last == '\n') return;
+	g_string_append_c(flat->text, '\n');
+	flat->length++;
+	flat->last = '\n';
+}
+
+static void flat_append(FlatText *flat, gunichar character) {
+	if (flat->pending_break && character != '\n') flat_break(flat);
+	flat->pending_break = FALSE;
+	g_string_append_unichar(flat->text, character);
+	flat->length++;
+	flat->last = character;
+}
+
+static AtspiAccessible *embedded_object(AtspiHypertext *hypertext, gint offset) {
+	if (hypertext == NULL) return NULL;
+	GError *error = NULL;
+	gint index = atspi_hypertext_get_link_index(hypertext, offset, &error);
+	if (error != NULL || index < 0) {
+		clear_error(&error);
+		return NULL;
+	}
+	AtspiHyperlink *link = atspi_hypertext_get_link(hypertext, index, &error);
+	if (error != NULL || link == NULL) {
+		clear_error(&error);
+		return NULL;
+	}
+	AtspiAccessible *object = atspi_hyperlink_get_object(link, 0, &error);
+	g_object_unref(link);
+	if (error != NULL) {
+		clear_error(&error);
+		if (object != NULL) g_object_unref(object);
+		return NULL;
+	}
+	return object;
+}
+
+/*
+ * Rich editors (contenteditable in Chromium and Firefox) expose each block as
+ * a child, represented in the parent's text by U+FFFC. Replaces those
+ * characters with the children's text and maps the caret and selection, which
+ * the parent reports at the embedded character, to the child's position.
+ */
+static void flatten_text(FlatText *flat, AtspiAccessible *accessible,
+		gint depth, FlatPositions *positions) {
+	positions->caret = -1;
+	positions->selection_start = -1;
+	positions->selection_end = -1;
+	if (flat->failed) return;
+	if (++flat->nodes > MAX_FLATTEN_NODES || depth > MAX_FLATTEN_DEPTH) {
+		flat->failed = TRUE;
+		return;
+	}
+	AtspiText *text = atspi_accessible_get_text_iface(accessible);
+	if (text == NULL) return;
+
+	GError *error = NULL;
+	gint count = atspi_text_get_character_count(text, &error);
+	if (error != NULL || count < 0 || flat->length + count > MAX_FLATTEN_CHARS) {
+		clear_error(&error);
+		g_object_unref(text);
+		flat->failed = TRUE;
+		return;
+	}
+	gint caret = atspi_text_get_caret_offset(text, &error);
+	if (error != NULL) {
+		clear_error(&error);
+		caret = -1;
+	}
+	AtspiRange *selection = read_selection(text);
+	gint selection_start = selection == NULL ? -1 : selection->start_offset;
+	gint selection_end = selection == NULL ? -1 : selection->end_offset;
+	g_free(selection);
+	gchar *value = read_text(text, 0, count, &error);
+	g_object_unref(text);
+	if (value == NULL) {
+		clear_error(&error);
+		flat->failed = TRUE;
+		return;
+	}
+
+	AtspiHypertext *hypertext = atspi_accessible_get_hypertext_iface(accessible);
+	const gchar *cursor = value;
+	for (gint index = 0; index <= count && !flat->failed; index++) {
+		if (caret == index && positions->caret < 0)
+			positions->caret = flat->length;
+		if (selection_start == index && positions->selection_start < 0)
+			positions->selection_start = flat->length;
+		if (selection_end == index && positions->selection_end < 0)
+			positions->selection_end = flat->length;
+		if (index == count || *cursor == '\0') break;
+
+		gunichar character = g_utf8_get_char(cursor);
+		cursor = g_utf8_next_char(cursor);
+		if (character != EMBEDDED_OBJECT_CHARACTER) {
+			flat_append(flat, character);
+			continue;
+		}
+		AtspiAccessible *child = embedded_object(hypertext, index);
+		if (child == NULL) continue;
+		gboolean block = is_block_role(child);
+		if (block) flat_break(flat);
+		glong child_start = flat->length;
+		FlatPositions inner;
+		flatten_text(flat, child, depth + 1, &inner);
+		g_object_unref(child);
+		if (block) flat->pending_break = TRUE;
+		// Firefox may not know the parent's caret yet while the child does.
+		if ((caret == index || caret == index + 1 ||
+				(caret < 0 && positions->caret < 0)) && inner.caret >= 0)
+			positions->caret = inner.caret;
+		else if (caret == index)
+			positions->caret = child_start;
+		if (selection_start == index && inner.selection_start >= 0)
+			positions->selection_start = inner.selection_start;
+		else if (selection_start == index)
+			positions->selection_start = child_start;
+		if (selection_end == index + 1 && inner.selection_end >= 0)
+			positions->selection_end = inner.selection_end;
+	}
+	if (hypertext != NULL) g_object_unref(hypertext);
+	g_free(value);
+}
+
+static gchar *utf8_substring(const gchar *value, glong start, glong end) {
+	const gchar *from = g_utf8_offset_to_pointer(value, start);
+	const gchar *to = g_utf8_offset_to_pointer(value, end);
+	return g_strndup(from, to - from);
+}
+
+static TextData *read_flattened_context(AtspiText *text, gboolean selection_only) {
+	FlatText flat = {.text = g_string_new(NULL)};
+	FlatPositions positions;
+	flatten_text(&flat, ATSPI_ACCESSIBLE(text), 0, &positions);
+	gboolean has_selection = positions.selection_start >= 0 &&
+		positions.selection_end > positions.selection_start;
+	gchar *value = g_string_free(flat.text, FALSE);
+	// Polish replaces the whole selection. Never return only a prefix of it.
+	if (flat.failed || (!has_selection && positions.caret < 0) ||
+		(has_selection &&
+			positions.selection_end - positions.selection_start > MAX_SELECTION_CHARS)) {
+		g_free(value);
+		return NULL;
+	}
+
+	TextData *data = g_new0(TextData, 1);
+	data->selected = has_selection ? utf8_substring(value,
+		positions.selection_start, positions.selection_end) : g_strdup("");
+	if (selection_only) {
+		data->contents = g_strdup("");
+		data->before = g_strdup("");
+		data->after = g_strdup("");
+		g_free(value);
+		return data;
+	}
+	glong before_end = has_selection ? positions.selection_start : positions.caret;
+	glong after_start = has_selection ? positions.selection_end : positions.caret;
+	data->before = utf8_substring(value,
+		MAX(0, before_end - MAX_CONTEXT_CHARS), before_end);
+	data->after = utf8_substring(value, after_start,
+		MIN(flat.length, after_start + MAX_CONTEXT_CHARS));
+	data->contents = utf8_substring(value,
+		MAX(0, flat.length - MAX_CONTEXT_CHARS), flat.length);
+	g_free(value);
+	return data;
+}
+
+static gboolean has_embedded_objects(AtspiText *text) {
+	AtspiHypertext *hypertext =
+		atspi_accessible_get_hypertext_iface(ATSPI_ACCESSIBLE(text));
+	if (hypertext == NULL) return FALSE;
+	GError *error = NULL;
+	gint links = atspi_hypertext_get_n_links(hypertext, &error);
+	g_object_unref(hypertext);
+	clear_error(&error);
+	return links > 0;
+}
+
+/*
+ * Firefox loads a field's text into its accessibility cache on the first
+ * request from a client and answers that request as an empty field without a
+ * caret. A real empty field still reports caret 0.
+ */
+static void wait_for_text(AtspiText *text) {
+	for (gint attempt = 0; attempt < TEXT_RETRY_ATTEMPTS; attempt++) {
+		GError *error = NULL;
+		gint count = atspi_text_get_character_count(text, &error);
+		gint caret = error == NULL ? atspi_text_get_caret_offset(text, &error) : 0;
+		gboolean pending = error == NULL && count == 0 && caret < 0;
+		clear_error(&error);
+		if (!pending) return;
+		g_usleep(TEXT_RETRY_DELAY_MS * 1000);
+	}
+}
+
 static TextData *read_context(AtspiText *text, gboolean selection_only) {
+	wait_for_text(text);
+	if (has_embedded_objects(text))
+		return read_flattened_context(text, selection_only);
 	GError *error = NULL;
 	gint count = atspi_text_get_character_count(text, &error);
 	if (error != NULL || count < 0) {
 		clear_error(&error);
 		return NULL;
 	}
-	AtspiRange *selection = atspi_text_get_selection(text, 0, &error);
-	if (error != NULL) {
-		clear_error(&error);
-		selection = NULL;
-	}
+	AtspiRange *selection = read_selection(text);
 	// Polish replaces the whole selection. Never return only a prefix of it.
 	if (selection != NULL &&
 		selection->end_offset - selection->start_offset > MAX_SELECTION_CHARS) {
@@ -1118,7 +1506,7 @@ static int print_active_ide_context(int argc, char **argv) {
 		return 0;
 	}
 
-	atspi_set_timeout(75, 75);
+	atspi_set_timeout(CALL_TIMEOUT_MS, CALL_TIMEOUT_MS);
 	if (atspi_init() != 0) {
 		print_ide_context(NULL);
 		return 0;
@@ -1179,7 +1567,7 @@ static int print_active_url(int argc, char **argv) {
 		return 0;
 	}
 
-	atspi_set_timeout(75, 75);
+	atspi_set_timeout(CALL_TIMEOUT_MS, CALL_TIMEOUT_MS);
 	if (atspi_init() != 0) {
 		print_url("");
 		return 0;
@@ -1545,7 +1933,7 @@ static int observe_edited_text(int argc, char **argv) {
 		g_free(pasted_text);
 		return 0;
 	}
-	atspi_set_timeout(75, 75);
+	atspi_set_timeout(CALL_TIMEOUT_MS, CALL_TIMEOUT_MS);
 	if (atspi_init() != 0) {
 		g_free(pasted_text);
 		return 0;
@@ -1679,7 +2067,13 @@ int main(int argc, char **argv) {
 		return 0;
 	}
 
-	atspi_set_timeout(75, 75);
+	/*
+	 * A new client first downloads the application's whole cached tree
+	 * (GetItems). In long Chromium pages that reply delays the next calls past
+	 * the timeout; these lookups make only a few calls and need no cache.
+	 */
+	g_setenv("ATSPI_NO_CACHE", "1", TRUE);
+	atspi_set_timeout(CALL_TIMEOUT_MS, CALL_TIMEOUT_MS);
 	if (atspi_init() != 0) {
 		if (selection_only) print_selection("");
 		else print_context(FALSE, NULL);

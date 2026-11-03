@@ -42,7 +42,7 @@ port comunitario y puede romperse con una futura actualizacion del servicio.
 
 ## Compatibilidad y progreso
 
-Referencia: **Wispr Flow 1.6.1337**, revisada el **31 de octubre de 2026**.
+Referencia: **Wispr Flow 1.6.1337**, revisada el **3 de noviembre de 2026**.
 La tabla refleja el codigo integrado en `main`. Es un seguimiento manual de
 funciones; no expresa un porcentaje de paridad con macOS o Windows.
 El objetivo principal es Arch x86_64 con Hyprland; el pegado Wayland depende
@@ -75,8 +75,8 @@ del protocolo de teclado virtual y puede no funcionar en GNOME o KDE.
 | Funcion | Estado | Verificacion y trabajo pendiente |
 |---|---|---|
 | Identidad de la app activa | ✅ Implementada | Hyprland y X11 aportan app, ventana y PID; se informa al iniciar el dictado. |
-| Contexto del campo y posicion del cursor | 🟡 Parcial | AT-SPI probado en aplicaciones aisladas; depende de que la app exponga accesibilidad y de `useAxContext`. |
-| Lectura del texto seleccionado | 🟡 Parcial | AT-SPI, sin modificar el portapapeles. Se rechazan selecciones de mas de 10 000 caracteres; falta cobertura por aplicacion. |
+| Contexto del campo y posicion del cursor | ✅ Implementada | [Issue #9](https://github.com/torturado/whsprflow-arch/issues/9): matriz en Xvfb con el helper nativo. Caret, selección y texto correctos en Chromium (`input`, `textarea` y `contenteditable` con párrafos), VS Code, Zen/Firefox, GTK3, GTK4 y Qt6, también con el campo bajo 1200 mensajes. Contraseñas, campos de solo lectura, botones y terminales devuelven «sin contexto». Requiere `useAxContext` y que la app exponga AT-SPI; Chromium y Electron (T3 Code, VS Code) solo lo hacen con accesibilidad activada. Detalle en [docs/helper-contract.md](docs/helper-contract.md#44-contexto-del-campo-por-aplicación). No se verificó con una cuenta ni en Wayland de extremo a extremo. |
+| Lectura del texto seleccionado | 🟡 Parcial | AT-SPI, sin modificar el portapapeles. Se rechazan selecciones de mas de 10 000 caracteres. Chromium devuelve el texto real de una selección entre párrafos de un `contenteditable`; falta cobertura del modo selección en el resto de aplicaciones. |
 | Polish y comandos sobre una seleccion | 🟡 Parcial | Lectura de seleccion y respuesta de pegado implementadas. Falta validar seleccion → transformacion → sustitucion con una cuenta. |
 | URL y contexto de la pestaña del navegador | ✅ Implementada | AT-SPI obtiene la URL HTTP(S) del documento superior asociado a la pestaña seleccionada; Chromium en Xvfb valida pestañas, dos ventanas, foco en iframe/barra de direcciones y texto/selección; Zen valida iframe y el caso seguro → `data:` → seguro. El cliente 1.6.1297 acepta los tres mensajes. Requiere `useAxContext` y árbol accesible. |
 | Contexto especializado de IDE | ✅ Implementada | VS Code real en Xvfb valida archivo activo, codigo enfocado, cambio de ventana/archivo y preferencia desactivada; el helper envia `CursorContextUpdate` por fd 3 y el cliente oficial 1.6.1297 lo acepta y extrae simbolos de codigo. Requiere `useAxContext` y accesibilidad de VS Code. |

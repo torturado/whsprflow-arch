@@ -544,8 +544,22 @@ tampoco las implementa (inferido, §1.5).
      `beforeText`, `afterText` y `selectedText`.
    - *Mecanismo*: `runtime/atspi-text.c` usa libatspi sobre D-Bus. En Hyprland se
      obtiene el PID de `hyprctl -j activewindow`; en X11, de `_NET_ACTIVE_WINDOW` y
-     `_NET_WM_PID`. El recorrido se limita a 500 objetos y 40 niveles, busca un campo
-     enfocado y editable y lee caret, texto y selección. `beforeText`, `afterText` y
+     `_NET_WM_PID`. Primero pide a cada ventana de la app, con la interfaz
+     Collection, los objetos con estado `FOCUSED` (una sola llamada, hasta 200 ms).
+     Si varias ventanas tienen un campo enfocado, gana la ventana `ACTIVE`; si sigue
+     habiendo más de uno, no devuelve contexto. Si la app no implementa Collection o
+     no devuelve ningún campo (Qt solo busca bajo la ventana), recorre el árbol hasta
+     500 objetos y 40 niveles. Del campo enfocado y editable lee caret, texto y
+     selección; la selección 0 se usa solo si `GetNSelections` es mayor que 0 y no
+     está vacía. Si el campo contiene objetos incrustados (U+FFFC, como los párrafos
+     de un `contenteditable`), sustituye cada uno por el texto de su hijo, separa los
+     bloques con salto de línea y traslada caret y selección al hijo; este aplanado se
+     limita a 100 objetos, 20 niveles y 20 000 caracteres, y por encima no devuelve
+     contexto. Firefox responde a la primera petición de un cliente con el campo
+     vacío y sin caret, y a veces sin el caret del padre aunque el párrafo hijo sí
+     lo tenga: el helper repite la lectura hasta 5 veces cada 10 ms mientras el
+     campo esté vacío con caret −1, y usa el caret del hijo cuando el padre no lo
+     conoce. `beforeText`, `afterText` y
      `contents` se limitan a 500 caracteres; se rechazan selecciones mayores de 10 000,
      sin devolver texto parcial. La lectura falla
      cerrada para roles o atributos de contraseña, protección o privacidad. En Wayland se comprueba el PID antes y
@@ -553,18 +567,17 @@ tampoco las implementa (inferido, §1.5).
      otra ventana.
    - *Privacidad y latencia*: el bundle define `useAxContext: true` por defecto en
      1.6.1209 y 1.6.1297, y la lectura sólo se activa mientras
-     `prefs.user.useAxContext` siga activo. AT-SPI tiene timeout interno de 75 ms y
-     el proceso nativo se mata a los 150 ms;
-     en Hyprland cada comprobación de foco tiene 50 ms. En las pruebas el helper tardó
-     entre 3,7 y 25,1 ms; ante timeout o error se emite la forma «could not get» y el
+     `prefs.user.useAxContext` siga activo. Las llamadas AT-SPI tienen timeout de
+     75 ms, salvo la búsqueda por Collection (200 ms), y el proceso nativo se mata a
+     los 300 ms; la app espera hasta 3 s la respuesta y el evento de `DictationStart`
+     no bloquea el dictado. El helper desactiva la caché de libatspi
+     (`ATSPI_NO_CACHE=1`): sin ello, la descarga inicial del árbol (`GetItems`) en
+     páginas largas de Chromium retrasaba las llamadas siguientes más allá del timeout.
+     En Hyprland cada comprobación de foco tiene 50 ms. En Chromium (§4.4) el helper
+     tardó de 7 a 94 ms, y hasta 196 ms con 1200 mensajes y un `contenteditable` de
+     90 párrafos; ante timeout o error se emite la forma «could not get» y el
      dictado continúa. No se habilita ni persiste ningún ajuste global de accesibilidad.
-   - *Cobertura*: GTK4 expuso texto y selección sin configuración adicional; GTK3 no
-     expuso el árbol en las pruebas, ni con `gail:atk-bridge` y `toolkit-accessibility`.
-     Qt6 requirió `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`. Chromium y Electron requirieron
-     `ACCESSIBILITY_ENABLED=1` junto con `--force-renderer-accessibility`; una opción
-     de lanzamiento explícita puede habilitarlo por proceso. Firefox y `foot` no se
-     pudieron verificar como editores compatibles en este entorno; `foot` no expuso
-     texto AT-SPI. Firefox no estaba instalado.
+   - *Cobertura*: ver la matriz de §4.4.
 
 2a. **Contexto de código de Cursor y VS Code** (`CursorContextUpdate`, resuelto en A).
    - *Contrato*: el payload oficial contiene `fileNames`, `textAreaContents` y
@@ -855,6 +868,53 @@ no usa esos parches ni B: instala A y adapta su bundle con `scripts/patch-bundle
   `DictationStart` y `DictationStop` de `handle()`; la antigua recomendación de
   parchear el main para emularlos queda obsoleta. Sigue abierto el silencio de otras
   sesiones de audio que se infiere del helper de Windows (los puntos 1 y 7 de §4.1).
+
+### 4.4 Contexto del campo por aplicación
+
+Matriz del [issue #9](https://github.com/torturado/whsprflow-arch/issues/9),
+revisada el 3 de noviembre de 2026 con `runtime/atspi-text.c` compilado desde este
+repositorio. Cada app se ejecutó en una sesión privada (D-Bus propio, Xvfb y bus
+AT-SPI aislados) y se consultó con `linux-atspi-text context <pid>` y
+`linux-atspi-text selection <pid>`. El caret o la selección se colocaron desde la
+app (CDP en Chromium, la URL del fixture en Zen, `-g archivo:línea:columna` en
+VS Code y la API del toolkit en GTK y Qt). En Chromium también se pulsó
+`ArrowRight` como evento de teclado real. El fixture HTML contiene un `input`, un
+`textarea`, un `contenteditable` con dos párrafos, un campo de contraseña, uno de
+solo lectura y un botón; las variantes largas anteponen 300, 600 o 1200 mensajes
+con secciones y listas y anidan el campo en 6 u 8 grupos.
+
+| App y versión | Configuración de la prueba | Campos verificados | Resultado |
+|---|---|---|---|
+| Chromium 156 (`--app`) | `ACCESSIBILITY_ENABLED=1` y `--force-renderer-accessibility` | `input`, `textarea`, `contenteditable` (caret, selección entre párrafos), `ArrowRight` real, 300 y 1200 mensajes | Correcto. Con 1200 mensajes, 17 de 18 lecturas fueron correctas (40–94 ms); la primera tras cargar la página excedió el timeout y no devolvió contexto. |
+| VS Code 1.144 (Electron) | Lo anterior y `editor.accessibilitySupport: on`, sin chat | Editor en línea 1 y 2 | Correcto. |
+| Zen 1.24b (Firefox) | `GNOME_ACCESSIBILITY=1` | `input`, `textarea`, `contenteditable`, selección entre párrafos, 600 mensajes | Correcto. |
+| GTK4 4.24 | Ninguno | `GtkEntry` (caret, selección), `GtkTextView` multilínea | Correcto. |
+| GTK3 3.24 | Ninguno; la ventana necesita el foco de teclado | `GtkEntry`, `GtkTextView` | Correcto. |
+| Qt 6.12 (PySide6 6.12) | `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` | `QLineEdit`, `QPlainTextEdit` | Correcto. |
+| Ghostty, Alacritty | No exponen un campo de texto | Terminal | «Sin contexto», sin error. |
+
+Casos que deben fallar de forma segura, todos con `couldNotGetTextBoxInfo: true`:
+`input type=password` en Chromium y Zen, `GtkPasswordEntry`, `GtkEntry` de GTK3
+con visibilidad desactivada, `QLineEdit` en modo contraseña, `input readonly`,
+un botón enfocado, un `contenteditable` de 120 o 250 párrafos (por encima del
+límite de aplanado) y una app sin árbol accesible. Una `GtkEntry` de GTK4 con visibilidad desactivada
+solo expone los caracteres de máscara; el helper no lee el secreto, pero
+devuelve esa máscara como texto.
+
+El helper anterior a este cambio fallaba en la misma matriz:
+
+- Situaba el caret al principio del campo en Chromium, VS Code, Zen y
+  `QPlainTextEdit`, porque usaba la selección 0 aunque no hubiera ninguna.
+- Devolvía U+FFFC en lugar del texto de un `contenteditable`, también en el modo
+  selección que usa Polish.
+- Con el campo bajo 300 mensajes o más no encontraba el campo enfocado.
+
+*Limitaciones.* La accesibilidad de Chromium y Electron no está activa por defecto.
+En un escritorio donde nadie la ha pedido, apps como T3 Code, Helium, Signal o
+VS Code no se registran en el bus AT-SPI y el helper responde «sin contexto», como
+el stub de 1.6.1264; Flow pega igualmente. No se verificó una cuenta autenticada,
+la transcripción con este contexto ni Wayland de extremo a extremo, y no se probó
+T3 Code: su compositor se representó con el `contenteditable` del fixture.
 
 ## 5. Entrada del indicador flotante en Hyprland
 
