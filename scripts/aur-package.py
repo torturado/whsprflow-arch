@@ -32,6 +32,7 @@ LOCAL_SOURCES = {
     "helper-launcher": "runtime/helper-launcher",
     "x11-input.c": "runtime/x11-input.c",
     "wayland-shortcuts.c": "runtime/wayland-shortcuts.c",
+    "wayland-clipboard.c": "runtime/wayland-clipboard.c",
     "atspi-text.c": "runtime/atspi-text.c",
     "wispr-flow": "bin/wispr-flow",
     "wispr-flow-configure": "bin/wispr-flow-configure",

@@ -97,7 +97,7 @@ output_parent="$(dirname -- "$output_dir")"
 [[ -d $output_parent && -w $output_parent ]] \
 	|| die "El padre del directorio de salida no existe o no es escribible: $output_parent"
 
-for cmd in cc file grep install node od pkg-config python3 realpath tr unzip; do
+for cmd in cc file grep install node od pkg-config python3 realpath tr unzip wayland-scanner; do
 	command -v "$cmd" >/dev/null 2>&1 || die "Falta la dependencia de build '$cmd'."
 done
 asar_cmd="$(command -v "$asar_bin" 2>/dev/null)" \
@@ -115,7 +115,7 @@ nupkg="$(canonical_file "$nupkg" 'El NUPKG')"
 electron_zip="$(canonical_file "$electron_zip" 'El ZIP de Electron')"
 sqlite_bin="$(canonical_file "$sqlite_bin" 'El modulo SQLite')"
 for support_file in main.cjs platform.cjs helper.cjs meeting-audio.cjs helper-launcher \
-	x11-input.c wayland-shortcuts.c atspi-text.c media.cjs; do
+	x11-input.c wayland-shortcuts.c wayland-clipboard.c atspi-text.c media.cjs; do
 	[[ -f $script_dir/runtime/$support_file ]] \
 		|| die "Falta runtime/$support_file."
 done
@@ -229,6 +229,14 @@ cc -O2 -Wall -Wextra -Werror "$script_dir/runtime/x11-input.c" \
 IFS=' ' read -ra gio_flags <<< "$(pkg-config --cflags --libs gio-2.0)"
 cc -O2 -Wall -Wextra -Werror "$script_dir/runtime/wayland-shortcuts.c" \
 	-o "$resources_dst/bin/linux-wayland-shortcuts" "${gio_flags[@]}"
+data_control_xml="$(pkg-config --variable=pkgdatadir wayland-protocols)/staging/ext-data-control/ext-data-control-v1.xml"
+[[ -r $data_control_xml ]] || die 'Falta ext-data-control-v1.xml; instala wayland-protocols.'
+wayland-scanner client-header "$data_control_xml" "$work_dir/ext-data-control-v1-client-protocol.h"
+wayland-scanner private-code "$data_control_xml" "$work_dir/ext-data-control-v1-protocol.c"
+IFS=' ' read -ra wayland_flags <<< "$(pkg-config --cflags --libs wayland-client)"
+cc -O2 -Wall -Wextra -Werror -I"$work_dir" "$script_dir/runtime/wayland-clipboard.c" \
+	"$work_dir/ext-data-control-v1-protocol.c" \
+	-o "$resources_dst/bin/linux-wayland-clipboard" "${wayland_flags[@]}"
 IFS=' ' read -ra atspi_flags <<< "$(pkg-config --cflags --libs atspi-2 gobject-2.0 x11)"
 cc -O2 -Wall -Wextra -Werror "$script_dir/runtime/atspi-text.c" \
 	-o "$resources_dst/bin/linux-atspi-text" "${atspi_flags[@]}"
@@ -249,6 +257,7 @@ for runtime_file in \
 	"$resources_dst/linux-helper-launcher" \
 	"$resources_dst/bin/linux-x11-input" \
 	"$resources_dst/bin/linux-wayland-shortcuts" \
+	"$resources_dst/bin/linux-wayland-clipboard" \
 	"$resources_dst/bin/linux-atspi-text" \
 	"$work_dir/runtime/app-version"
 do

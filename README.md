@@ -12,8 +12,9 @@ la parte que interactua con el sistema:
 - **Sin grupo `input` ni reglas udev.** Los atajos globales se registran en el
   portal `GlobalShortcuts` y como binds temporales de Hyprland; en X11, los
   atajos contextuales se observan con XRecord y llegan tambien a la ventana
-  enfocada. El pegado usa el protocolo de teclado virtual de Wayland (`wtype`)
-  y `wl-copy`. Ningun proceso necesita leer `/dev/input` ni escribir en
+  enfocada. En Hyprland, el atajo de pegar lo envia el propio compositor
+  (`send_shortcut`); en otros compositores Wayland, el protocolo de teclado
+  virtual (`wtype`). Ningun proceso necesita leer `/dev/input` ni escribir en
   `/dev/uinput`.
 - **Indicador de dictado corregido en Hyprland.** Una regla de ventana aplicada
   en tiempo de ejecucion quita blur, sombra y borde, lo fija en todos los
@@ -42,7 +43,7 @@ port comunitario y puede romperse con una futura actualizacion del servicio.
 
 ## Compatibilidad y progreso
 
-Referencia: **Wispr Flow 1.6.1337**, revisada el **3 de noviembre de 2026**.
+Referencia: **Wispr Flow 1.6.1337**, revisada el **4 de noviembre de 2026**.
 La tabla refleja el codigo integrado en `main`. Es un seguimiento manual de
 funciones; no expresa un porcentaje de paridad con macOS o Windows.
 El objetivo principal es Arch x86_64 con Hyprland; el pegado Wayland depende
@@ -61,10 +62,10 @@ del protocolo de teclado virtual y puede no funcionar en GNOME o KDE.
 |---|---|---|
 | Flow Hub, preferencias y datos locales | ✅ Implementada | CI arranca el cliente, comprueba ventanas, migraciones y cierre limpio. |
 | Microfono y dictado | ✅ Implementada | Se conserva la ruta de audio y ASR de Wispr. CI no valida una transcripcion autenticada. |
-| Atajo para iniciar y terminar el dictado | ✅ Implementada | Portal y binds de Hyprland; XGrabKey en X11. Falta validar el flujo completo en la sesion de escritorio. |
-| Mantener pulsado para dictar (PTT) | ✅ Implementada | Se manejan pulsacion y liberacion. Falta la comprobacion de extremo a extremo en el escritorio. |
-| Pegado y resultado de insercion | ✅ Implementada | `wtype` y `wl-copy` en Wayland; XTest en X11; se emite `PasteOutcome`. Falta verificar el pegado real en aplicaciones. |
-| Pegado en terminales | ✅ Implementada | Usa Ctrl+Shift+V en terminales conocidos. Falta verificarlo por terminal. |
+| Atajo para iniciar y terminar el dictado | ✅ Implementada | [Issue #13](https://github.com/torturado/whsprflow-arch/issues/13): en Hyprland 0.57 anidado, con layout es y us, cada pulsación de Ctrl+Alt+Espacio produce una señal `Activated` del portal y sus `KeypressEvent` de pulsación y liberación en fd 3. XGrabKey en X11. En el escritorio (Hyprland 0.57, `input:follow_mouse=1`, layout us intl) y con una cuenta, el atajo inicia y termina un dictado cuya transcripción llega a Kitty. |
+| Mantener pulsado para dictar (PTT) | ✅ Implementada | [Issue #13](https://github.com/torturado/whsprflow-arch/issues/13): soltando D→Alt→Ctrl, Ctrl→Alt→D y Alt→D→Ctrl, el cliente recibe las tres liberaciones y no queda ninguna tecla retenida en el compositor. Un pegado que llega con Ctrl+Alt aún pulsados entra como Ctrl+V y no dispara Ctrl+Alt+V. En el escritorio, con una cuenta y en los tres órdenes, la transcripción llega a una ventana GTK3 con `PasteOutcome` `true`, y al terminar no queda ninguna tecla retenida. |
+| Pegado y resultado de insercion | ✅ Implementada | [Issue #13](https://github.com/torturado/whsprflow-arch/issues/13): ASCII, acentos, emoji, varias líneas y 10 000 caracteres llegan idénticos (sha256) con es y us a GTK3, GTK4, Qt6, Chromium, Helium, Zen, T3 Code y, por XWayland, a GTK3, Qt6, Chromium y Zen. En Wayland, `PasteOutcome` es `false` si ninguna app lee el portapapeles en el segundo siguiente al atajo, y el cliente muestra su aviso. XTest en X11, sin esa comprobación. |
+| Pegado en terminales | ✅ Implementada | [Issue #13](https://github.com/torturado/whsprflow-arch/issues/13): Ctrl+Shift+V llega idéntico a Alacritty, Ghostty, Kitty, Foot, Ptyxis, Konsole, GNOME Console y tmux dentro de Foot. Konsole pide confirmación antes de pegar 10 000 caracteres. Un terminal cuyo atajo de pegar no es Ctrl+Shift+V recibe `^V` y `PasteOutcome` es `false`. |
 | Sonidos de inicio y fin | ✅ Implementada | Eventos del helper comprobados con el cliente; respetan la preferencia de sonidos. |
 | Indicador flotante de dictado | ✅ Implementada | [Issue #8](https://github.com/torturado/whsprflow-arch/issues/8): en Hyprland 0.56.2 anidado dentro de KWin virtual, los clics nativos llegan a Cancelar y Detener en `input:follow_mouse=1` y `3`. En modo 1, el proceso principal cambia temporalmente a modo 3 mientras el puntero está sobre un control y vuelve a modo 1 al salir, ocultar el indicador, recargar la configuración o cerrar Flow. Una preparación de recuperación que vence mantiene los clics en paso y se reintenta mientras el indicador siga visible. Un helper separado restaura el modo 1 si el proceso principal cae. La prueba conserva el foco de teclado, la selección y el widget enfocado del editor durante la pulsación y la liberación; `PasteText` llega a ese mismo editor inmediatamente después del clic. También comprueba el paso transparente de clics, los cambios en caliente 1↔3, el modo 2 sin captura, el cambio por hover entre dos apps, el ciclo de hide/show, la recarga y la recuperación tras cierre y caída. Usa un perfil desconectado y un fixture local; no valida una cuenta, una transcripción ni operaciones cloud. Otros modos y compositores no están verificados. |
 | Cancelar con Esc y registrar el Undo de Polish desde otra app | ✅ Implementada | Esc cancela solo durante dictado activo o Polish/diff; Ctrl+Z llega a la ventana externa y el cliente marca solo el registro de Polish de la cuenta actual durante 40 s. El cliente oficial comprobó la cancelacion y el cambio del registro local con fixtures en X11; Ctrl+Z sintetico no genero eventos duplicados. Un portal D-Bus privado comprobo el reenvio de una activacion inactiva, la recursividad y la limpieza de binds. No se verifico una cuenta, una transcripcion/Polish cloud ni un compositor Wayland real; Flow no deshace texto arbitrario. |
@@ -108,8 +109,8 @@ del protocolo de teclado virtual y puede no funcionar en GNOME o KDE.
 | Idiomas y formato automatico del texto | 🔎 Sin verificar | Dependen del cliente y los servicios de Wispr; falta una comprobacion por funcion e idioma. |
 | Extensiones nativas, paneles flotantes y dispositivos BLE | ⬜ Pendiente | Sin implementacion Linux; algunas son exclusivas de macOS y no forman parte de la paridad con Windows. |
 
-**Siguiente validacion:** dictado, PTT y pegado en el escritorio; despues Polish
-sobre una seleccion y una reunion manual de principio a fin. Las pruebas de
+**Siguiente validacion:** Polish sobre una seleccion y una reunion manual de
+principio a fin. Las pruebas de
 audio privado y el arranque de CI no verifican esos recorridos autenticados.
 
 Al cambiar una funcion, actualizar su estado, la evidencia y el trabajo pendiente
@@ -146,7 +147,7 @@ wispr-flow --doctor
 No ejecutes el instalador ni la app con `sudo`; el script lo pide solo cuando
 hace falta. El instalador:
 
-- instala las dependencias de Arch (incluidos `asar`, `wtype` y `wl-clipboard`);
+- instala las dependencias de Arch (incluidos `asar`, `wayland-protocols`, `wtype` y `wl-clipboard`);
 - descarga el cliente oficial, Electron y el modulo SQLite, y verifica sus SHA-256;
 - aplica los parches Linux y compila los dos helpers nativos de `runtime/`;
 - instala la app en `/opt/wispr-flow` y el comando `/usr/local/bin/wispr-flow`;
@@ -199,8 +200,15 @@ que no sea modificadora: los binds del compositor no admiten combinaciones como
 en Hyprland, se omite y tambien se avisa.
 
 Al pegar se usa `Ctrl+V`, o `Ctrl+Shift+V` si la ventana activa es un terminal
-conocido (Alacritty, Ghostty, Kitty, Foot, WezTerm, Warp...). En Wayland la
-transcripcion queda en el portapapeles.
+conocido (Alacritty, Ghostty, Kitty, Foot, Ptyxis, Konsole, GNOME Console,
+WezTerm, Warp...). Si tu terminal
+pega con otro atajo, Flow no puede pegar en el y muestra su aviso de pegado
+fallido.
+
+En Wayland la transcripcion sustituye al contenido del portapapeles y se queda
+alli; no se restaura lo que habia antes. Se ofrece solo como texto plano, asi
+que el formato enriquecido de algunas transcripciones no llega a la app. Un
+gestor de portapapeles guarda tambien cada transcripcion en su historial.
 
 El perfil, la sesion y las preferencias se guardan en `~/.config/Wispr Flow/`.
 No compartas ese directorio ni `~/.cache/wispr-flow/launcher.log`.
@@ -241,6 +249,9 @@ exacta de su ejecutable; no usa `pkill` por nombre.
   stdin/fd 3 y reenvia cada peticion al proceso principal.
 - `runtime/wayland-shortcuts.c` registra los atajos en el portal y los empareja
   con binds Lua de Hyprland; los binds contextuales no consumen la pulsacion.
+- `runtime/wayland-clipboard.c` pone la transcripcion en el portapapeles con
+  `ext-data-control-v1` y avisa cuando una app la lee, que es como se sabe si
+  el pegado llego.
 - `runtime/x11-input.c` consulta la ventana activa, pega, libera atajos y
   observa con XRecord las combinaciones contextuales sin capturar la entrada original.
 
@@ -277,8 +288,8 @@ repite los pasos 2 y 3 en cada push y pull request.
 ## Seguridad
 
 El helper no necesita permisos especiales: los atajos pasan por el portal y el
-compositor, y el pegado por el protocolo de teclado virtual, que solo permite
-escribir en la ventana con el foco. La app conserva el sandbox de Chromium en
+compositor, y el pegado por el compositor o el protocolo de teclado virtual,
+que solo escriben en la ventana con el foco. La app conserva el sandbox de Chromium en
 las instalaciones del sistema; las instalaciones `--user` dependen de los user
 namespaces del kernel.
 
@@ -334,7 +345,9 @@ namespaces del kernel.
   de Notetaker y sigue el aviso de consentimiento de Wispr. Consulta
   `docs/helper-contract.md`.
 - En GNOME o KDE el pegado puede no funcionar, porque dependen del protocolo de
-  teclado virtual.
+  teclado virtual. Fuera de Hyprland, `wtype` sube su propio keymap para cada
+  atajo: GTK3, las apps XWayland y algunos terminales ignoran ese Ctrl+V, y un
+  modificador que el usuario mantiene pulsado se suma al atajo.
 
 ## Desinstalar
 

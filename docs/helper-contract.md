@@ -349,9 +349,9 @@ Linux envía esos campos y conserva el `ACK` de `DictationStart`.
 | DictationStart | inicio de dictado (`sendHelperRequest)("DictationStart",{includeOffscreen`) | fire-and-forget. **En Windows dispara el sonido de inicio, el silencio de medios y el push `TextBoxInfo`** | sí | sí | impl: caso `DictationStart` emite `AppInfoUpdate` con app, bundle y URL accesible, `TextBoxInfo`, sonido si está habilitado y refresco de medios | stub (ACK) |
 | RecordingStarted | renderer confirma que el micro está activo (`sendHelperRequest)("RecordingStarted")`) | fire-and-forget | sí | sí | stub: caso `RecordingStarted` | stub |
 | DictationStop | fin (`Ue(I._W.Stopping)…sendHelperRequest)("DictationStop")`) y descarte (`currentTranscriptionTask.abort()),(0,G.sendHelperRequest)("DictationStop")`) | fire-and-forget. **En Windows: restaurar audio y sonido de fin (inferido)** | sí | sí | impl: caso `DictationStop` restaura medios y emite el sonido si está habilitado | stub |
-| PasteText | `pasteTextAndRelaunchHelperIfNeeded` (12 sitios: dictado, Polish, extensiones) | cualquier respuesta; con `propagateError`, un fallo solo se registra en el log. **La app espera además un evento `PasteOutcome`** (§3) | sí | sí | impl: caso `PasteText`; `paste()` emite `PasteOutcome` | impl :161, **sin `PasteOutcome`**. kukapu histórico: Ctrl+Shift+V en terminales Hyprland |
+| PasteText | `pasteTextAndRelaunchHelperIfNeeded` (12 sitios: dictado, Polish, extensiones) | cualquier respuesta; con `propagateError`, un fallo solo se registra en el log. **La app espera además un evento `PasteOutcome`** (§3) | sí | sí | impl: caso `PasteText`; `paste()` emite `PasteOutcome`. En Hyprland el atajo de pegar se envía con `hl.dsp.send_shortcut`; en Wayland, `success` indica si alguna app leyó el portapapeles después del atajo (§4.1, punto 3) | impl :161, **sin `PasteOutcome`**. kukapu histórico: Ctrl+Shift+V en terminales Hyprland |
 | CancelPaste | cancelar el pegado con renderizado diferido del portapapeles (`[CancelPaste] Sending CancelPaste`) | fire-and-forget | sí | sí | stub: caso `CancelPaste` (A no usa renderizado diferido) | stub |
-| SimulateKeyPress | 13 sitios: Enter tras pegar («press enter», stacked messages, anillo BLE, EnterRebind), ↑/← para mover el cursor tras pegar, Backspace (Polish en Slack), Ctrl+Z, Ctrl+A y Ctrl+Shift+Home (Polish), y reenvío desde el renderer | fire-and-forget | sí | sí | impl: caso `SimulateKeyPress` (`simulateKey()`, wtype/X11) | impl :172 (uinput/XTEST) |
+| SimulateKeyPress | 13 sitios: Enter tras pegar («press enter», stacked messages, anillo BLE, EnterRebind), ↑/← para mover el cursor tras pegar, Backspace (Polish en Slack), Ctrl+Z, Ctrl+A y Ctrl+Shift+Home (Polish), y reenvío desde el renderer | fire-and-forget | sí | sí | impl: caso `SimulateKeyPress` (`simulateKey()`: `send_shortcut` en Hyprland, wtype en otros compositores Wayland, XTest en X11) | impl :172 (uinput/XTEST) |
 | GetActiveAppInfo | 12 sitios: lista de bloqueo al iniciar y al pegar (`Deny-list start gate`, `Deny-list paste gate`), snooze de la burbuja, reuniones | `ActiveAppInfo` → `{appName:"unknown",bundleId:"",url:""}`; `windowTitle` opcional; **300 ms** | sí | sí | impl: caso `GetActiveAppInfo`; `url` viene de AT-SPI si `useAxContext` está activo y la pestaña es accesible | impl :189 (X11 `_NET_*`, KWin, extensión GNOME o AT-SPI; `url:""`) |
 | GetAppInfo | extensiones `getAppInfo`, post-onboarding (`(0,G.getAppInfo)().then(e=>{const t=e.bundleId`) | `AppInfo` → `appName`, `bundleId` y `url` | sí | sí | impl: caso `GetAppInfo`; `url` viene de AT-SPI si `useAxContext` está activo y la pestaña es accesible | impl :193 |
 | GetTextBoxInfo | extensiones `pasteText` (**si `couldNotGetTextBoxInfo\|\|!isEditable`, no se pega y se muestra la notificación de «void dictation»**), extensiones `getTextBoxInfo`, Polish (texto corto, editable) | `TextBoxInfo` → `{accessibilityIsFunctioning,couldNotGetTextBoxInfo,isEditable,contents,beforeText,afterText,selectedText}` | sí | sí | impl: AT-SPI, condicionado por `prefs.user.useAxContext` | stub (ACK → default) |
@@ -621,6 +621,14 @@ tampoco las implementa (inferido, §1.5).
    - *Mecanismo*: emitir `PasteOutcome{pasteId,success,timeElapsedMs,reason?}` después
      de `PasteText` y usar `type:"SOME_ERROR_TYPES"` en `proto::error`.
    - *Esfuerzo*: S. *Riesgo*: bajo.
+   - *En A*: en Windows, `success` significa que la app destino pidió los datos
+     del portapapeles con renderizado diferido. En Wayland, `linux-wayland-clipboard`
+     toma el portapapeles con `ext-data-control-v1` y avisa de cada lectura. Las
+     lecturas inmediatas de los gestores de portapapeles terminan antes del atajo;
+     si nadie lee el portapapeles en el segundo siguiente, `success` es `false` y el
+     cliente muestra su aviso de pegado fallido. X11, los compositores sin
+     `ext-data-control-v1` y los gestores que se quedan con el portapapeles
+     (`wl-clip-persist`) no permiten confirmarlo y responden `success:true`.
 
 4. **Identidad de la app durante el dictado en B; URL del navegador (resuelta en A).**
    - *Qué se pierde en B*: `appName` y `appBundleID` quedan vacíos en cada dictado

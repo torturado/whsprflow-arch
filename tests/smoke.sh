@@ -106,7 +106,7 @@ cmp "$root/LICENSE" "$aur_dir/LICENSES/0BSD.txt"
 
 python3 "$root/scripts/aur-package.py" stage "$tmp/aur"
 for name in PKGBUILD .SRCINFO whsprflow-arch.install assemble-app.sh patch-bundle.py \
-	platform.cjs wayland-shortcuts.c atspi-text.c media.cjs meeting-audio.cjs wispr-flow LICENSE; do
+	platform.cjs wayland-shortcuts.c wayland-clipboard.c atspi-text.c media.cjs meeting-audio.cjs wispr-flow LICENSE; do
 	[[ -f $tmp/aur/$name ]]
 done
 
