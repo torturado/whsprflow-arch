@@ -118,6 +118,17 @@ PATCHES = [
         rf'(\(\$=\(0,{ID}\.Bi\)\(e)(\)\))',
         r'\1,void 0,16\2',
     ),
+    Patch(
+        # Hovering the meeting pill maps a translucent outline of where the
+        # notepad will open. Wayland neither lets the client place it nor
+        # honours focusable:false, so it lands away from the notepad and takes
+        # keyboard focus from the app in use on every hover. Treat every
+        # request as a hide there; X11 keeps the outline.
+        "no-wayland-meeting-expand-preview",
+        rf"(\.SetExpandPreview,!1,\({ID},({ID})\)=>\{{if\()(!\2\.visible)(\)return void {ID}\(\);)",
+        r'\1\3||"linux"===process.platform&&Boolean(process.env.WAYLAND_DISPLAY)'
+        r'&&!process.argv.includes("--ozone-platform=x11")\4',
+    ),
 ]
 
 HUB_PRELOAD_PATCHES = [
