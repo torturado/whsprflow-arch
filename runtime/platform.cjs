@@ -9,7 +9,6 @@ const { createConnection } = require("node:net");
 const { createInterface } = require("node:readline");
 const { promisify } = require("node:util");
 const { join } = require("node:path");
-const os = require("node:os");
 const execute = promisify(execFile);
 // Must match the installed wispr-flow.desktop; see linux-main.cjs.
 const appId = "wispr-flow";
@@ -1823,12 +1822,9 @@ function install(integration) {
           isClamshellMode: false,
         });
       case "GetDeviceInfo":
-        return response("DeviceInfo", {
-          status: "partial",
-          osName: "Linux",
-          osVersion: os.release(),
-          model: os.machine(),
-        });
+        // The client only uses this for analytics and stops polling on
+        // "missing", so no hardware or OS details leave the machine from here.
+        return response("DeviceInfo", { status: "missing" });
       case "GetActiveAppInfo":
       case "GetAppInfo": {
         const info = await activeApp();

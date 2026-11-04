@@ -357,7 +357,7 @@ Linux envía esos campos y conserva el `ACK` de `DictationStart`.
 | GetTextBoxInfo | extensiones `pasteText` (**si `couldNotGetTextBoxInfo\|\|!isEditable`, no se pega y se muestra la notificación de «void dictation»**), extensiones `getTextBoxInfo`, Polish (texto corto, editable) | `TextBoxInfo` → `{accessibilityIsFunctioning,couldNotGetTextBoxInfo,isEditable,contents,beforeText,afterText,selectedText}` | sí | sí | impl: AT-SPI, condicionado por `prefs.user.useAxContext` | stub (ACK → default) |
 | GetSelectedTextViaCopy | Polish/comandos sobre la selección (`getSelectedTextViaCopy)(l.Zd.Slack)`) y búsqueda por voz con la selección (`No selected text, trying to get it via copy`) | `SelectedTextViaCopy` → `{afterText,beforeText,contents,selectedText}`; request `copyMode` opcional (`"slack"`) | sí | sí | impl: selección AT-SPI de la app enfocada; sin copy-probe | impl :217 (AT-SPI `atspi_sel.rs`, sin copy-probe) |
 | SetFocusChangeDetectorState | sólo cuando una extensión se suscribe a cambios de campo (`subscribeTextBoxChange`) | fire-and-forget | sí (sólo con extensiones) | sí | ausente | impl :244 (activa la emisión de `AppInfoUpdate`) |
-| GetDeviceInfo | analítica (fabricante y modelo) tras cada (re)lanzamiento del helper | `DeviceInfo` → `{status:"pending"}`; hasta 6 sondeos y luego `error` | sí | sí | impl: caso `GetDeviceInfo` (`status:"partial"`) | stub (ACK → 6 sondeos → error) |
+| GetDeviceInfo | analítica (fabricante y modelo) tras cada (re)lanzamiento del helper | `DeviceInfo` → `{status:"pending"}`; hasta 6 sondeos y luego `error` | sí | sí | stub: caso `GetDeviceInfo` (`status:"missing"`, sin datos del equipo; el cliente deja de sondear) | stub (ACK → 6 sondeos → error) |
 | GetHardwareInfo | promo de ratón (`connectedMice`), log de dispositivos de audio; clamshell sólo en macOS | `HardwareInfo` → `{isClamshellMode:false,hasAppleFnKey:true}` | sí | sí | stub: caso `GetHardwareInfo` | stub (ACK → default `hasAppleFnKey:true`, que sólo se lee en macOS) |
 | GetMicrophoneHolders | telemetría ante `NotReadableError` del micrófono (todas las plataformas); detección de reuniones (sólo darwin/win32) | `MicrophoneHolders` → `{holders:[],deviceInUse:false,detectionMethod:"unsupported"}` | parcial (sólo telemetría) | sí | stub: caso `GetMicrophoneHolders` | stub (ACK → default) |
 | SetMicrophoneHoldersMonitor | detección automática de reuniones (`"darwin"!==process.platform&&"win32"!==process.platform\|\|null===u`) | `MicrophoneHoldersMonitorStatus` → `{subscribed:false,supported:false}` | no | ¿? | stub: caso `SetMicrophoneHoldersMonitor` | stub |
@@ -390,19 +390,20 @@ un tipo helper→app. A no implementa `StoreFocusedAppAndElement` ni
 
 | Helper | impl | stub | ausente |
 |---|---|---|---|
-| A | 19 (incluye dos parciales) | 7 | 27 |
+| A | 18 (incluye dos parciales) | 8 | 27 |
 | B | 11 | 42 (todo `ACK`) | 0 |
 | kukapu histórico (B parcheado) | 11 | 42 | 0 |
 | Windows (referencia, handler con nombre) | 37 | — | 16 sin handler con nombre (en su mayoría solo macOS, inferido) |
 
 - **A impl**: IsReady, UpdateShortcuts, CheckStaleKeys, DictationStart (parcial),
   DictationStop (parcial: medios y sonido), PasteText, SimulateKeyPress, GetActiveAppInfo,
-  GetAppInfo, GetTextBoxInfo, GetSelectedTextViaCopy, GetDeviceInfo,
+  GetAppInfo, GetTextBoxInfo, GetSelectedTextViaCopy,
   GetMicrophonePrivacyStatus, GetAccessibilityStatus, RequestAccessibilityPermission
   y HelperAppShutdown; UpdateFeatureFlags, StartAllIntervals y StopAllIntervals
   controlan el monitor de FlowFetch.
-- **A stub**: StartAccessibilityServices, RecordingStarted, CancelPaste, GetHardwareInfo,
-  GetMicrophoneHolders, SetMicrophoneHoldersMonitor y GetSystemAudioStatus.
+- **A stub**: StartAccessibilityServices, RecordingStarted, CancelPaste, GetDeviceInfo,
+  GetHardwareInfo, GetMicrophoneHolders, SetMicrophoneHoldersMonitor y
+  GetSystemAudioStatus.
 - **B impl**: IsReady, PasteText, SimulateKeyPress, GetActiveAppInfo, GetAppInfo,
   GetRunningApps, GetSelectedTextViaCopy, GetAccessibilityStatus,
   SetFocusChangeDetectorState, CheckStaleKeys y HelperAppShutdown.
@@ -848,7 +849,12 @@ tampoco las implementa (inferido, §1.5).
     `PasteBlocked`, `TrackAnalyticsEvent`, `HardwareInfoUpdate`).
     - *Qué se pierde*: sólo telemetría y la promo de ratón. B provoca 6 sondeos
       inútiles de `GetDeviceInfo` en cada arranque.
-    - *Esfuerzo*: S. *Riesgo*: bajo.
+    - *Decisión en A*: no se implementa, por privacidad. `GetDeviceInfo` responde
+      `{status:"missing"}`, el valor que el cliente usa en sus pruebas E2E: termina
+      el sondeo y los eventos de analítica no reciben fabricante, modelo ni
+      versión del sistema desde el helper. El registro del dispositivo de la cuenta
+      sigue usando los valores por defecto del cliente (`process.platform` y
+      `os.release()`). Los demás eventos de esta lista no se emiten.
 
 ### 4.2 Tecla Fn
 
