@@ -555,7 +555,8 @@ tampoco las implementa (inferido, §1.5).
      de un `contenteditable`), sustituye cada uno por el texto de su hijo, separa los
      bloques con salto de línea y traslada caret y selección al hijo; este aplanado se
      limita a 100 objetos, 20 niveles y 20 000 caracteres, y por encima no devuelve
-     contexto. Firefox responde a la primera petición de un cliente con el campo
+     contexto; tampoco lo devuelve si algún hijo tiene rol o atributos de
+     contraseña, protección o privacidad. Firefox responde a la primera petición de un cliente con el campo
      vacío y sin caret, y a veces sin el caret del padre aunque el párrafo hijo sí
      lo tenga: el helper repite la lectura hasta 5 veces cada 10 ms mientras el
      campo esté vacío con caret −1, y usa el caret del hijo cuando el padre no lo
@@ -887,7 +888,7 @@ con secciones y listas y anidan el campo en 6 u 8 grupos.
 |---|---|---|---|
 | Chromium 156 (`--app`) | `ACCESSIBILITY_ENABLED=1` y `--force-renderer-accessibility` | `input`, `textarea`, `contenteditable` (caret, selección entre párrafos), `ArrowRight` real, 300 y 1200 mensajes | Correcto. Con 1200 mensajes, 17 de 18 lecturas fueron correctas (40–94 ms); la primera tras cargar la página excedió el timeout y no devolvió contexto. |
 | VS Code 1.144 (Electron) | Lo anterior y `editor.accessibilitySupport: on`, sin chat | Editor en línea 1 y 2 | Correcto. |
-| Zen 1.24b (Firefox) | `GNOME_ACCESSIBILITY=1` | `input`, `textarea`, `contenteditable`, selección entre párrafos, 600 mensajes | Correcto. |
+| Zen 1.24b (Firefox) | `GNOME_ACCESSIBILITY=1` | `input`, `textarea`, `contenteditable`, selección entre párrafos, 600 mensajes | Correcto. En la primera lectura tras cargar la página, Firefox a veces aún no expone la selección entre párrafos: el helper devuelve solo el caret o «sin contexto» (2 a 3 de cada 6 sesiones, igual que el helper anterior). |
 | GTK4 4.24 | Ninguno | `GtkEntry` (caret, selección), `GtkTextView` multilínea | Correcto. |
 | GTK3 3.24 | Ninguno; la ventana necesita el foco de teclado | `GtkEntry`, `GtkTextView` | Correcto. |
 | Qt 6.12 (PySide6 6.12) | `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` | `QLineEdit`, `QPlainTextEdit` | Correcto. |
@@ -896,8 +897,9 @@ con secciones y listas y anidan el campo en 6 u 8 grupos.
 Casos que deben fallar de forma segura, todos con `couldNotGetTextBoxInfo: true`:
 `input type=password` en Chromium y Zen, `GtkPasswordEntry`, `GtkEntry` de GTK3
 con visibilidad desactivada, `QLineEdit` en modo contraseña, `input readonly`,
-un botón enfocado, un `contenteditable` de 120 o 250 párrafos (por encima del
-límite de aplanado) y una app sin árbol accesible. Una `GtkEntry` de GTK4 con visibilidad desactivada
+un botón enfocado, un `contenteditable` de 100, 120 o 250 párrafos (por encima del
+límite de aplanado), un `contenteditable` con un párrafo `class="private"` o con
+más de 20 000 caracteres en total, y una app sin árbol accesible. Una `GtkEntry` de GTK4 con visibilidad desactivada
 solo expone los caracteres de máscara; el helper no lee el secreto, pero
 devuelve esa máscara como texto.
 

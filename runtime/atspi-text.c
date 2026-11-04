@@ -1150,6 +1150,10 @@ static gboolean is_block_role(AtspiAccessible *accessible) {
 static void flat_break(FlatText *flat) {
 	flat->pending_break = FALSE;
 	if (flat->length == 0 || flat->last == '\n') return;
+	if (flat->length >= MAX_FLATTEN_CHARS) {
+		flat->failed = TRUE;
+		return;
+	}
 	g_string_append_c(flat->text, '\n');
 	flat->length++;
 	flat->last = '\n';
@@ -1158,6 +1162,10 @@ static void flat_break(FlatText *flat) {
 static void flat_append(FlatText *flat, gunichar character) {
 	if (flat->pending_break && character != '\n') flat_break(flat);
 	flat->pending_break = FALSE;
+	if (flat->failed || flat->length >= MAX_FLATTEN_CHARS) {
+		flat->failed = TRUE;
+		return;
+	}
 	g_string_append_unichar(flat->text, character);
 	flat->length++;
 	flat->last = character;
@@ -1233,6 +1241,10 @@ static void flatten_text(FlatText *flat, AtspiAccessible *accessible,
 	AtspiHypertext *hypertext = atspi_accessible_get_hypertext_iface(accessible);
 	const gchar *cursor = value;
 	for (gint index = 0; index <= count && !flat->failed; index++) {
+		// Text after a block starts on a new line, so positions there do too.
+		if (flat->pending_break && index < count && *cursor != '\0' &&
+				g_utf8_get_char(cursor) != '\n')
+			flat_break(flat);
 		if (caret == index && positions->caret < 0)
 			positions->caret = flat->length;
 		if (selection_start == index && positions->selection_start < 0)
@@ -1249,6 +1261,11 @@ static void flatten_text(FlatText *flat, AtspiAccessible *accessible,
 		}
 		AtspiAccessible *child = embedded_object(hypertext, index);
 		if (child == NULL) continue;
+		if (is_sensitive_field(child)) {
+			g_object_unref(child);
+			flat->failed = TRUE;
+			break;
+		}
 		gboolean block = is_block_role(child);
 		if (block) flat_break(flat);
 		glong child_start = flat->length;
