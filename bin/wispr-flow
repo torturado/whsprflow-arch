@@ -43,14 +43,16 @@ exact_pids() {
 	done
 }
 
-# The Linux helper runs the same Electron binary as Node, with its script as
-# the first argument; Chromium children carry --type=.
+# The Linux helper and the media and meeting-audio services run the same
+# Electron binary as Node, with their script as the first argument; Chromium
+# children carry --type=.
 main_electron_pids() {
 	local pid args
 	while read -r pid; do
 		[[ -n $pid && -r /proc/$pid/cmdline ]] || continue
 		args="$(tr '\0' ' ' < "/proc/$pid/cmdline")"
-		[[ $args == *'--type='* || $args == *"$helper_script"* ]] || printf '%s\n' "$pid"
+		[[ $args == *'--type='* || $args == *"$app_dir/resources/linux-"*.cjs* ]] \
+			|| printf '%s\n' "$pid"
 	done < <(exact_pids "$electron_bin")
 }
 
@@ -250,10 +252,54 @@ hide_hub() {
 	printf 'Flow Hub oculto; Electron y el helper siguen activos.\n'
 }
 
+# Field context, Polish on a selection and learning from corrections read
+# other apps through AT-SPI.
+check_accessibility() {
+	local reply address config pref value
+	if ! reply="$(gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
+			--method org.a11y.Bus.GetAddress 2>/dev/null)"; then
+		fail 'El bus de accesibilidad (org.a11y.Bus) no responde: Flow no leera el contexto ni aprendera de tus correcciones'
+		return
+	fi
+	address="${reply#\(\'}"
+	address="${address%\',\)}"
+	# A second at-spi-bus-launcher with the same XDG_RUNTIME_DIR replaces the
+	# socket file; the running bus keeps listening on the old one, unreachable.
+	if gdbus call --address "$address" --dest org.freedesktop.DBus \
+			--object-path /org/freedesktop/DBus --method org.freedesktop.DBus.GetId \
+			>/dev/null 2>&1; then
+		pass "Bus de accesibilidad accesible ($address)"
+	else
+		fail "El bus de accesibilidad no acepta conexiones ($address). Reinicialo con 'systemctl --user restart at-spi-dbus-bus.service' y vuelve a abrir las apps"
+	fi
+
+	if [[ $(gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
+			--method org.freedesktop.DBus.Properties.Get org.a11y.Status IsEnabled \
+			2>/dev/null) == *true* ]]; then
+		pass 'Accesibilidad activada en la sesion (org.a11y.Status.IsEnabled)'
+	else
+		info 'org.a11y.Status.IsEnabled es false: Chromium, Electron y Qt solo exponen sus campos si se inician con accesibilidad (ver README)'
+	fi
+
+	config="${XDG_CONFIG_HOME:-$HOME/.config}/Wispr Flow/config.json"
+	[[ -r $config ]] || return
+	for pref in useAxContext shouldAutoLearnWords; do
+		value="$(jq -r --arg pref "$pref" '.prefs.user[$pref] | select(. != null)' "$config" 2>/dev/null)"
+		case "$pref:$value" in
+			*:true) pass "Preferencia $pref activada" ;;
+			useAxContext:false)
+				info 'Preferencia useAxContext desactivada: Flow no lee el contexto del campo ni aprende de tus correcciones' ;;
+			shouldAutoLearnWords:false)
+				info 'Preferencia shouldAutoLearnWords desactivada: Flow no aprende palabras de tus correcciones' ;;
+		esac
+	done
+}
+
 run_doctor() {
 	local rc=0 main_count helper_count tool
 	pass() { printf '[PASS] %s\n' "$*"; }
 	fail() { printf '[FAIL] %s\n' "$*"; rc=1; }
+	info() { printf '[INFO] %s\n' "$*"; }
 
 	printf 'Wispr Flow %s, Electron %s\n' \
 		"$(< "$app_dir/app-version")" "$(< "$app_dir/version")"
@@ -311,6 +357,8 @@ run_doctor() {
 			fail 'Hyprland no acepta hyprctl eval; se necesita Hyprland >= 0.55'
 		fi
 	fi
+
+	check_accessibility
 
 	if command -v xdg-mime >/dev/null 2>&1 \
 		&& [[ $(xdg-mime query default x-scheme-handler/wispr-flow 2>/dev/null) == wispr-flow.desktop ]]; then

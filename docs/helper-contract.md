@@ -810,6 +810,32 @@ tampoco las implementa (inferido, §1.5).
      dictado siguiente. Las dos preferencias desactivadas evitaron emitir el evento.
      La ejecución no estaba autenticada: no afirma que una palabra aprendida se
      añadiera al diccionario ni que se sincronizara con el servicio.
+   - *Qué hace el cliente con la corrección* (bundle 1.6.1337): el handler guarda
+     la observación del `pasteId`; para un dictado llama a
+     `updateHistoryAndDictionary`, que escribe `History.editedText`. Si
+     `shouldAutoLearnWords` está activo, alinea el texto pegado con el editado y
+     toma sustituciones de hasta 4 palabras. Descarta las palabras vacías, las que
+     ya están en el diccionario y las contracciones, y envía como máximo 4
+     candidatas a `AriaWebClient.extractEditedWords`. Solo las que acepta ese
+     clasificador en la nube entran en `Dictionary` con `source` `USER_EDITS`.
+     `contentObservationEndReason` y `editDistanceToDictated` solo alimentan
+     métricas y no intervienen en el aprendizaje; el helper no los envía. El campo
+     `History.editedTextStatus` no lo usa el proceso principal, así que
+     `NOT_EXTRACTED` no indica si llegó una corrección.
+   - *Diagnóstico*: `observe` escribe `{"type":"unavailable","reason":…}` cuando
+     no puede seguir el campo (`bus`, `application` o `web-content`, ver §4.4) y
+     `{"type":"finished","reason":…}` cuando la app no informa del texto pegado
+     (`paste-not-observed`) o la edición no se distingue del pegado
+     (`ambiguous-edit`). Ninguno lleva texto del campo. `platform.cjs` escribe en
+     el log una línea `AT-SPI:` por causa y proceso, y no reenvía nada al cliente.
+   - *Verificación de punta a punta* (4 de noviembre de 2026): el runtime
+     montado por `ci-build.sh`, con este helper, en Xvfb con un bus AT-SPI y un
+     `XDG_RUNTIME_DIR` propios. Una app Electron 43 recibe el `PasteText` por
+     XTest y corrige una palabra con `execCommand('insertText')`. Con
+     `ACCESSIBILITY_ENABLED=1` y `--force-renderer-accessibility`, el cliente
+     recibe `UpdateEditedText` con el texto corregido. Sin la opción, el log
+     indica `exposes no web content`; sin la variable, `is not on the
+     accessibility bus`. En ninguno de los dos casos se emite el evento.
    - *Esfuerzo y riesgo*: M; limitado al campo enfocado y al tramo pegado, pero
      requiere que la aplicación objetivo exponga el texto mediante AT-SPI.
 
@@ -925,10 +951,59 @@ El helper anterior a este cambio fallaba en la misma matriz:
   selección que usa Polish.
 - Con el campo bajo 300 mensajes o más no encontraba el campo enfocado.
 
+*Activación en Chromium y Electron.* Según `ui/accessibility/platform/atk_util_auralinux.cc`
+y `content/browser/accessibility/browser_accessibility_state_impl_auralinux.cc`
+de Chromium, la ventana se registra en el bus si `ACCESSIBILITY_ENABLED`,
+`GNOME_ACCESSIBILITY` o `QT_ACCESSIBILITY` valen `1`. Si no hay ninguna, decide
+`org.a11y.Status.IsEnabled`, y solo cuando esa llamada falla, la clave
+`toolkit-accessibility` de GSettings. El contenido web completo solo se activa
+con `--force-renderer-accessibility` o si Chromium encuentra un proceso `orca`.
+Las pruebas, en sesiones aisladas con Xvfb, lo confirman en todas las filas con
+Chromium 156.0.8078.79 y, en las filas sin nada, con `ACCESSIBILITY_ENABLED=1` y
+con las dos combinaciones completas, con Electron 43.8.6:
+
+| Arranque | Ventana en el bus | Campo de texto legible |
+|---|---|---|
+| Sin nada | No | No |
+| `--force-renderer-accessibility` | No | No |
+| `IsEnabled=true` antes de abrir la app | Sí | No |
+| `ACCESSIBILITY_ENABLED=1` | Sí | No |
+| `ACCESSIBILITY_ENABLED=1` o `IsEnabled=true`, más `--force-renderer-accessibility` | Sí | Sí |
+
+Activar `IsEnabled` con la app ya abierta no la registra. Suscribirse a eventos
+AT-SPI o recorrer el árbol varias veces tampoco activa el contenido web. En
+at-spi2-core 2.62, cambiar `toolkit-accessibility` no modifica `IsEnabled`.
+
+*Causa en la salida del helper.* Cuando no hay contexto por una configuración que
+el usuario puede corregir, `context` y `selection` añaden `unavailableReason` y
+`processId` al JSON. `platform.cjs` los quita antes de responder al cliente:
+
+| `unavailableReason` | Cuándo |
+|---|---|
+| `bus` | `atspi_init()` falla: el bus de accesibilidad no acepta conexiones. |
+| `application` | Ninguna aplicación del bus tiene el PID enfocado. |
+| `web-content` | La aplicación es `Chromium` (toolkit de Chromium y Electron) y todas sus ventanas responden por Collection que no tienen ningún `document-web`. Un error o un timeout dejan la causa sin indicar. |
+
+Un botón o un terminal enfocados, un campo de contraseña o Chromium con
+contenido web y el foco fuera de un campo no producen causa. Se comprobó con GTK3
+y con Chromium con `--force-renderer-accessibility` y el foco en un botón.
+
+*Bus de accesibilidad inaccesible.* `at-spi-bus-launcher` crea
+`$XDG_RUNTIME_DIR/at-spi/bus_N`, con N el número de `DISPLAY`. Una sesión de prueba
+con un D-Bus propio que conserva el `XDG_RUNTIME_DIR` del escritorio arranca otro
+lanzador. Ese lanzador sustituye el fichero del socket y, al terminar, deja la
+ruta sin nadie detrás: el bus del escritorio sigue en marcha, pero ningún cliente
+nuevo puede conectarse, y en todas las apps el helper responde `bus`. Se
+reprodujo en aislamiento y se recuperó reiniciando el lanzador;
+`wispr-flow --doctor` lo detecta con una llamada `GetId` a la dirección
+anunciada. Por eso las sesiones de prueba de este documento usan también un
+`XDG_RUNTIME_DIR` propio.
+
 *Limitaciones.* La accesibilidad de Chromium y Electron no está activa por defecto.
 En un escritorio donde nadie la ha pedido, apps como T3 Code, Helium, Signal o
 VS Code no se registran en el bus AT-SPI y el helper responde «sin contexto», como
-el stub de 1.6.1264; Flow pega igualmente. No se verificó una cuenta autenticada,
+el stub de 1.6.1264; Flow pega igualmente y el log indica la causa una vez por
+proceso. No se verificó una cuenta autenticada,
 la transcripción con este contexto ni Wayland de extremo a extremo, y no se probó
 T3 Code: su compositor se representó con el `contenteditable` del fixture.
 

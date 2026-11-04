@@ -76,12 +76,12 @@ del protocolo de teclado virtual y puede no funcionar en GNOME o KDE.
 | Funcion | Estado | Verificacion y trabajo pendiente |
 |---|---|---|
 | Identidad de la app activa | ✅ Implementada | Hyprland y X11 aportan app, ventana y PID; se informa al iniciar el dictado. |
-| Contexto del campo y posicion del cursor | ✅ Implementada | [Issue #9](https://github.com/torturado/whsprflow-arch/issues/9): matriz en Xvfb con el helper nativo. Caret, selección y texto correctos en Chromium (`input`, `textarea` y `contenteditable` con párrafos), VS Code, Zen/Firefox, GTK3, GTK4 y Qt6, también con el campo bajo 1200 mensajes. Contraseñas, campos de solo lectura, botones y terminales devuelven «sin contexto». Requiere `useAxContext` y que la app exponga AT-SPI; Chromium y Electron (T3 Code, VS Code) solo lo hacen con accesibilidad activada. Detalle en [docs/helper-contract.md](docs/helper-contract.md#44-contexto-del-campo-por-aplicación). No se verificó con una cuenta ni en Wayland de extremo a extremo. |
+| Contexto del campo y posicion del cursor | ✅ Implementada | [Issue #9](https://github.com/torturado/whsprflow-arch/issues/9): matriz en Xvfb con el helper nativo. Caret, selección y texto correctos en Chromium (`input`, `textarea` y `contenteditable` con párrafos), VS Code, Zen/Firefox, GTK3, GTK4 y Qt6, también con el campo bajo 1200 mensajes. Contraseñas, campos de solo lectura, botones y terminales devuelven «sin contexto». Requiere `useAxContext` y que la app exponga AT-SPI; Chromium y Electron (T3 Code, VS Code) solo lo hacen con `ACCESSIBILITY_ENABLED=1` y `--force-renderer-accessibility` (ver [Accesibilidad de las apps](#accesibilidad-de-las-apps)). Si la app no está en el bus o no expone su contenido web, o si el bus no acepta conexiones, el log lo indica una vez por app. Detalle en [docs/helper-contract.md](docs/helper-contract.md#44-contexto-del-campo-por-aplicación). No se verificó con una cuenta ni en Wayland de extremo a extremo. |
 | Lectura del texto seleccionado | 🟡 Parcial | AT-SPI, sin modificar el portapapeles. Se rechazan selecciones de mas de 10 000 caracteres. Chromium devuelve el texto real de una selección entre párrafos de un `contenteditable`; falta cobertura del modo selección en el resto de aplicaciones. |
 | Polish y comandos sobre una seleccion | 🟡 Parcial | Lectura de seleccion y respuesta de pegado implementadas. Falta validar seleccion → transformacion → sustitucion con una cuenta. |
 | URL y contexto de la pestaña del navegador | ✅ Implementada | AT-SPI obtiene la URL HTTP(S) del documento superior asociado a la pestaña seleccionada; Chromium en Xvfb valida pestañas, dos ventanas, foco en iframe/barra de direcciones y texto/selección; Zen valida iframe y el caso seguro → `data:` → seguro. El cliente 1.6.1297 acepta los tres mensajes. Requiere `useAxContext` y árbol accesible. |
 | Contexto especializado de IDE | ✅ Implementada | VS Code real en Xvfb valida archivo activo, codigo enfocado, cambio de ventana/archivo y preferencia desactivada; el helper envia `CursorContextUpdate` por fd 3 y el cliente oficial 1.6.1297 lo acepta y extrae simbolos de codigo. Requiere `useAxContext` y accesibilidad de VS Code. |
-| Aprender palabras a partir de correcciones | ✅ Implementada | Con `useAxContext` y `shouldAutoLearnWords` activos, AT-SPI sigue el tramo pegado y emite `UpdateEditedText` tras una corrección. Xvfb/Chromium comprueba el `pasteId`, el consumidor oficial del cliente y el historial local; con cualquiera de las preferencias desactivada no se emite. No se verificó la incorporación al diccionario ni la sincronización con una cuenta autenticada. |
+| Aprender palabras a partir de correcciones | ✅ Implementada | Con `useAxContext` y `shouldAutoLearnWords` activos, AT-SPI sigue el tramo pegado y emite `UpdateEditedText` tras una corrección. Xvfb/Chromium comprueba el `pasteId`, el consumidor oficial del cliente y el historial local; con cualquiera de las preferencias desactivada no se emite. La app enfocada debe exponer su campo: en Electron 43 bajo Xvfb, sin `--force-renderer-accessibility` no se observa nada, y con `ACCESSIBILITY_ENABLED=1` y la opción el helper emite la corrección. El log indica si la app no expone el campo o no informa del texto pegado. El cliente solo añade al diccionario las palabras que acepta su clasificador en la nube. No se verificó la incorporación al diccionario ni la sincronización con una cuenta autenticada. |
 | FlowFetch: detectar URL copiadas | ✅ Implementada | Sondeo de `clipboard.readText()` cada 250 ms solo con `flow-fetch.enabled === true` e intervalos activos; no reproduce el contenido preexistente al habilitar o reanudar, conserva el texto URL original y suprime el pegado propio. Xvfb valida el ciclo de vida y el pegado propio; Sway privado valida una copia externa sin foco, el frame fd 3 y el ACK del handler original de 1.6.1297. El runtime base 78525f1 falla al no emitir el evento. No se cambia el flag del servidor: el perfil anonimo no permitio verificar una fila `Links` ni la sincronizacion cloud. |
 
 ### Audio y reuniones
@@ -213,11 +213,44 @@ gestor de portapapeles guarda tambien cada transcripcion en su historial.
 El perfil, la sesion y las preferencias se guardan en `~/.config/Wispr Flow/`.
 No compartas ese directorio ni `~/.cache/wispr-flow/launcher.log`.
 
+## Accesibilidad de las apps
+
+El contexto del campo, Polish sobre una selección, la URL del navegador, el
+contexto de IDE y el aprendizaje de palabras a partir de tus correcciones leen la
+app enfocada por AT-SPI. Flow no activa la accesibilidad de otras apps ni cambia
+ajustes globales; cada toolkit la expone de una forma:
+
+| Apps | Qué necesitan |
+|---|---|
+| GTK3 y GTK4 | Nada. |
+| Qt 6 | `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` |
+| Firefox y Zen | `GNOME_ACCESSIBILITY=1` |
+| Chromium y apps Electron (T3 Code, VS Code, Slack, Discord, Obsidian, Signal, Helium…) | `ACCESSIBILITY_ENABLED=1` **y** `--force-renderer-accessibility`. VS Code también necesita `"editor.accessibilitySupport": "on"`. |
+
+En Chromium y Electron hacen falta las dos cosas. La variable, o
+`org.a11y.Status.IsEnabled` en la sesión, hace que la ventana aparezca en el bus
+de accesibilidad. La opción expone el contenido web, donde están los campos de
+texto. Cualquiera de las dos sola no basta, y la app solo las lee al arrancar.
+La opción aumenta el uso de CPU y memoria en páginas o conversaciones largas, así
+que conviene activarla solo en las apps donde dictas.
+
+Para una app que abres desde el menú, copia su `.desktop` a
+`~/.local/share/applications/` (si no está ya ahí) y cambia su línea `Exec`:
+
+```ini
+Exec=env ACCESSIBILITY_ENABLED=1 /ruta/a/T3-Code.AppImage --force-renderer-accessibility %U
+```
+
+Después cierra la app por completo y vuelve a abrirla. `wispr-flow --doctor`
+comprueba el bus de accesibilidad y las preferencias `useAxContext` y
+`shouldAutoLearnWords`. Cuando una app no expone el campo, `wispr-flow --logs`
+lo indica con una línea `AT-SPI:` que nombra la app y lo que le falta.
+
 ## Comandos
 
 ```bash
 wispr-flow --setup          # callback de login y reglas de Hyprland del usuario
-wispr-flow --doctor         # diagnostico de la instalacion y de la sesion
+wispr-flow --doctor         # diagnostico de la instalacion, la sesion y la accesibilidad
 wispr-flow --show           # trae Flow Hub al workspace actual
 wispr-flow --hide           # envia Flow Hub a special:wispr-flow
 wispr-flow --background     # inicia y deja Flow listo sin Hub visible
@@ -308,7 +341,14 @@ namespaces del kernel.
   Ajustes > Sistema mientras dictas. Las llamadas identificadas con rol de
   comunicacion no se silencian y el audio se restaura al terminar el dictado.
 - AT-SPI aporta el contexto y la seleccion del campo enfocado cuando la app lo
-  expone; Chromium y Electron pueden requerir accesibilidad activada por proceso.
+  expone; Chromium, Electron, Qt y Firefox necesitan que se active al iniciarlas
+  (ver [Accesibilidad de las apps](#accesibilidad-de-las-apps)).
+- Un segundo `at-spi-bus-launcher` con el mismo `XDG_RUNTIME_DIR`, por ejemplo
+  el de una prueba con un D-Bus propio, sustituye el socket
+  `$XDG_RUNTIME_DIR/at-spi/bus_N`. El bus del escritorio sigue en marcha pero
+  deja de aceptar conexiones nuevas, y Flow pierde el contexto y el aprendizaje
+  en todas las apps. `wispr-flow --doctor` lo detecta; se arregla con
+  `systemctl --user restart at-spi-dbus-bus.service` y volviendo a abrir las apps.
 - La URL del navegador tambien requiere `useAxContext` y que el navegador exponga
   AT-SPI. El helper vincula el documento con la pestaña seleccionada y exige que
   el documento este visible; el foco retenido por un documento oculto no puede

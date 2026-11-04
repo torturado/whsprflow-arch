@@ -5,6 +5,7 @@ const {
   systemPreferences,
 } = require("electron");
 const { execFile, execFileSync, spawn } = require("node:child_process");
+const { readFileSync } = require("node:fs");
 const { createConnection } = require("node:net");
 const { createInterface } = require("node:readline");
 const { promisify } = require("node:util");
@@ -189,6 +190,41 @@ function install(integration) {
     const prefs = integration.getState().prefs?.user;
     return prefs?.useAxContext === true && prefs?.shouldAutoLearnWords === true;
   };
+  // Without these, field context and correction learning stay empty with no
+  // visible cause; each one is logged once per application process. The
+  // native helper reports the process on X11, where activeApp() has none.
+  const accessibilityIssues = {
+    bus: "the accessibility bus does not accept connections; run wispr-flow --doctor",
+    application:
+      "is not on the accessibility bus; start Chromium and Electron apps with ACCESSIBILITY_ENABLED=1 and Qt apps with QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1",
+    "web-content":
+      "exposes no web content; start it with --force-renderer-accessibility",
+    "paste-not-observed":
+      "did not report the pasted text, so its corrections cannot be followed",
+    "ambiguous-edit":
+      "reported an edit that could not be separated from the pasted text",
+  };
+  const reportedAccessibilityIssues = new Set();
+  function reportAccessibilityIssue(reason, processId) {
+    if (!Object.hasOwn(accessibilityIssues, reason)) return;
+    const pid = Number.isSafeInteger(processId) && processId > 0 ? processId : null;
+    const key = reason === "bus" ? reason : `${reason}:${pid}`;
+    if (reportedAccessibilityIssues.has(key)) return;
+    reportedAccessibilityIssues.add(key);
+    if (reason === "bus") {
+      console.error(`AT-SPI: ${accessibilityIssues.bus}`);
+      return;
+    }
+    let name = "the focused application";
+    if (pid !== null) {
+      try {
+        name = `${readFileSync(`/proc/${pid}/comm`, "utf8").trim()} (pid ${pid})`;
+      } catch {
+        name = `pid ${pid}`;
+      }
+    }
+    console.error(`AT-SPI: ${name} ${accessibilityIssues[reason]}`);
+  }
   function readClipboardText() {
     try {
       return clipboard.readText();
@@ -454,6 +490,14 @@ function install(integration) {
         if (message.type === "ready") {
           observation.ready = true;
           resolveReady(true);
+        } else if (
+          message.type === "unavailable" ||
+          message.type === "finished"
+        ) {
+          reportAccessibilityIssue(
+            message.reason,
+            message.processId ?? target.processId,
+          );
         } else if (
           message.type === "update" &&
           typeof message.pastedText === "string" &&
@@ -777,6 +821,7 @@ function install(integration) {
       killSignal: "SIGKILL",
     });
     const value = JSON.parse(stdout);
+    reportAccessibilityIssue(value.unavailableReason, value.processId ?? processId);
 
     if (isHyprland && (await focusedWaylandProcessId()) !== processId) return null;
 
