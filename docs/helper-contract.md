@@ -781,10 +781,17 @@ tampoco las implementa (inferido, §1.5).
      puede actualizar el historial ni ejecutar su ruta de aprendizaje automático.
    - *Mecanismo en A*: si `useAxContext` y `shouldAutoLearnWords` están activos,
      antes de un pegado de texto plano se fija el campo AT-SPI enfocado y su caret
-     o selección. Se escucha `object:text-changed:insert` y `:delete` sólo en ese
-     objeto. La inserción debe coincidir con el texto de `PasteText`, su posición
-     inicial y el `pasteId`; el seguimiento del tramo usa offsets de caracteres
-     Unicode. Tras el `PasteOutcome` correcto, una edición del tramo emite
+     o selección. En un editor enriquecido (`contenteditable`) el texto del campo
+     muestra cada bloque como U+FFFC y Chromium notifica el pegado y las
+     ediciones en el bloque, no en el campo. Por eso se sigue el caret hasta el
+     bloque que lo contiene; si el bloque no conoce su caret, como el párrafo
+     vacío de Chromium, se toma su inicio. Se escucha
+     `object:text-changed:insert` y `:delete` sólo en ese objeto, y el foco se
+     sigue comprobando en el campo. La inserción debe coincidir con el texto de
+     `PasteText`, su posición inicial y el `pasteId`; el seguimiento del tramo usa
+     offsets de caracteres Unicode. El navegador guarda los espacios finales o
+     repetidos de un `contenteditable` como U+00A0, así que la comparación los
+     trata como espacios y el texto editado se envía con espacios normales. Tras el `PasteOutcome` correcto, una edición del tramo emite
      `UpdateEditedText` y el handler oficial consume la observación registrada.
      No se consulta el portapapeles para inferir cambios. Los campos de contraseña
      se rechazan al empezar y antes de leer el tramo.
@@ -836,6 +843,13 @@ tampoco las implementa (inferido, §1.5).
      recibe `UpdateEditedText` con el texto corregido. Sin la opción, el log
      indica `exposes no web content`; sin la variable, `is not on the
      accessibility bus`. En ninguno de los dos casos se emite el evento.
+   - *Editores enriquecidos*: en T3 Code el foco está en un `entry` cuyo texto es
+     un solo U+FFFC, con un `paragraph` dentro; el pegado y la escritura llegan
+     al párrafo, que conserva su objeto AT-SPI durante el mensaje. El helper
+     anterior escuchaba solo el `entry` y terminaba con `paste-not-observed`.
+     Con un `contenteditable` de un párrafo vacío en Electron 43 bajo Xvfb, el
+     helper anterior da `paste-not-observed` y este emite la corrección; un
+     `textarea` sigue emitiéndola igual.
    - *Esfuerzo y riesgo*: M; limitado al campo enfocado y al tramo pegado, pero
      requiere que la aplicación objetivo exponga el texto mediante AT-SPI.
 

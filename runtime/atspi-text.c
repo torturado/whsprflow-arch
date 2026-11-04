@@ -80,6 +80,8 @@ typedef struct {
 
 typedef struct {
 	AtspiAccessible *application;
+	/* The focused editable field, and the object inside it that reports edits. */
+	AtspiAccessible *field;
 	AtspiAccessible *target;
 	AtspiText *text;
 	AtspiEventListener *listener;
@@ -1759,7 +1761,7 @@ static gboolean same_accessible(AtspiAccessible *left,
 }
 
 static gboolean observation_target_focused(EditObservation *observation) {
-	AtspiStateSet *states = atspi_accessible_get_state_set(observation->target);
+	AtspiStateSet *states = atspi_accessible_get_state_set(observation->field);
 	if (states == NULL) return FALSE;
 	gboolean focused = state_contains(states, ATSPI_STATE_FOCUSED) &&
 		state_contains(states, ATSPI_STATE_EDITABLE);
@@ -1772,8 +1774,32 @@ static gboolean observation_target_focused(EditObservation *observation) {
 	return TRUE;
 }
 
+/*
+ * Browsers keep the trailing and repeated spaces of a contenteditable as
+ * U+00A0, so a rich editor can report a pasted space as a no-break space.
+ */
+static gchar *plain_spaces(const gchar *text) {
+	GString *plain = g_string_sized_new(strlen(text));
+	for (const gchar *cursor = text; *cursor != '\0';
+			cursor = g_utf8_next_char(cursor)) {
+		gunichar character = g_utf8_get_char(cursor);
+		g_string_append_unichar(plain, character == 0x00A0 ? ' ' : character);
+	}
+	return g_string_free(plain, FALSE);
+}
+
+static gboolean same_plain_text(const gchar *left, const gchar *right) {
+	gchar *plain_left = plain_spaces(left);
+	gchar *plain_right = plain_spaces(right);
+	gboolean same = g_strcmp0(plain_left, plain_right) == 0;
+	g_free(plain_left);
+	g_free(plain_right);
+	return same;
+}
+
+/* Returns the span with plain spaces, as the app pasted it. */
 static gchar *read_observed_span(EditObservation *observation) {
-	if (is_sensitive_field(observation->target)) return NULL;
+	if (is_sensitive_field(observation->field)) return NULL;
 	GError *error = NULL;
 	gint count = atspi_text_get_character_count(observation->text, &error);
 	if (error != NULL || count < 0 || observation->span_start < 0 ||
@@ -1794,7 +1820,9 @@ static gchar *read_observed_span(EditObservation *observation) {
 		g_free(value);
 		return NULL;
 	}
-	return value;
+	gchar *plain = plain_spaces(value);
+	g_free(value);
+	return plain;
 }
 
 static gint event_text_length(AtspiEvent *event);
@@ -1806,7 +1834,9 @@ static gboolean inserted_text_matches(EditObservation *observation,
 			g_utf8_strlen(observation->pasted_text, -1)) return FALSE;
 	if (G_VALUE_HOLDS_STRING(&event->any_data)) {
 		const gchar *inserted = g_value_get_string(&event->any_data);
-		if (inserted != NULL) return g_strcmp0(inserted, observation->pasted_text) == 0;
+		if (inserted != NULL)
+			return g_utf8_validate(inserted, -1, NULL) &&
+				same_plain_text(inserted, observation->pasted_text);
 	}
 	gint original_start = observation->span_start;
 	gint original_end = observation->span_end;
@@ -1816,7 +1846,7 @@ static gboolean inserted_text_matches(EditObservation *observation,
 	observation->span_start = original_start;
 	observation->span_end = original_end;
 	gboolean matches = current != NULL &&
-		g_strcmp0(current, observation->pasted_text) == 0;
+		same_plain_text(current, observation->pasted_text);
 	g_free(current);
 	return matches;
 }
@@ -1845,6 +1875,44 @@ static void print_observation_status(const gchar *type, const gchar *reason,
 	fflush(stdout);
 }
 
+/*
+ * Rich editors (contenteditable) show each block as U+FFFC in the focused
+ * field's text, and Chromium reports pastes and typing on the block that holds
+ * the caret, not on the field. Follows the caret down to that block and
+ * returns the caret there, or -1. Like flatten_text, a block that does not
+ * know its caret (Chromium's empty paragraph) has it at its start.
+ */
+static gint follow_caret_into_block(AtspiAccessible **accessible,
+		AtspiText **text) {
+	GError *error = NULL;
+	gint caret = atspi_text_get_caret_offset(*text, &error);
+	if (error != NULL) {
+		clear_error(&error);
+		return -1;
+	}
+	for (gint depth = 0; depth < MAX_FLATTEN_DEPTH && caret >= 0; depth++) {
+		AtspiHypertext *hypertext = atspi_accessible_get_hypertext_iface(*accessible);
+		AtspiAccessible *block = embedded_object(hypertext, caret);
+		if (hypertext != NULL) g_object_unref(hypertext);
+		if (block == NULL) break;
+		AtspiText *block_text = atspi_accessible_get_text_iface(block);
+		if (block_text == NULL) {
+			g_object_unref(block);
+			break;
+		}
+		g_object_unref(*text);
+		g_object_unref(*accessible);
+		*accessible = block;
+		*text = block_text;
+		caret = atspi_text_get_caret_offset(block_text, &error);
+		if (error != NULL || caret < 0) {
+			clear_error(&error);
+			caret = 0;
+		}
+	}
+	return caret;
+}
+
 static gboolean finish_edit_observation(EditObservation *observation,
 		gboolean emit_update) {
 	if (observation->finished) return G_SOURCE_REMOVE;
@@ -1859,7 +1927,7 @@ static gboolean finish_edit_observation(EditObservation *observation,
 		observation->changed && !observation->replacement_ambiguous) {
 		gchar *edited_text = read_observed_span(observation);
 		if (edited_text != NULL && *edited_text != '\0' &&
-			g_strcmp0(edited_text, observation->pasted_text) != 0) {
+			!same_plain_text(edited_text, observation->pasted_text)) {
 			fputs("{\"type\":\"update\",\"pastedText\":", stdout);
 			print_json_string(observation->pasted_text);
 			fputs(",\"editedText\":", stdout);
@@ -2069,25 +2137,28 @@ static int observe_edited_text(int argc, char **argv) {
 	}
 	gboolean password_focused = FALSE;
 	observation.text = find_focused_text(observation.application, TRUE, FALSE,
-		&password_focused, &observation.target);
+		&password_focused, &observation.field);
 	GError *error = NULL;
 	if (observation.text == NULL && !password_focused) {
 		const gchar *reason = unavailable_reason(observation.application);
 		if (reason != NULL)
 			print_observation_status("unavailable", reason, observation.pid);
 	}
-	if (observation.text == NULL || observation.target == NULL ||
+	if (observation.text == NULL || observation.field == NULL ||
 		password_focused || !observation_target_focused(&observation)) {
 		if (observation.text != NULL) g_object_unref(observation.text);
-		if (observation.target != NULL) g_object_unref(observation.target);
+		if (observation.field != NULL) g_object_unref(observation.field);
 		g_object_unref(observation.application);
 		atspi_exit();
 		g_free(pasted_text);
 		return 0;
 	}
+	observation.target = g_object_ref(observation.field);
+	gint caret = follow_caret_into_block(&observation.target, &observation.text);
 	if (ATSPI_OBJECT(observation.target)->path == NULL) {
 		g_object_unref(observation.text);
 		g_object_unref(observation.target);
+		g_object_unref(observation.field);
 		g_object_unref(observation.application);
 		atspi_exit();
 		g_free(pasted_text);
@@ -2108,12 +2179,11 @@ static int observe_edited_text(int argc, char **argv) {
 			selection->end_offset);
 		g_free(selection);
 	} else {
-		observation.insertion_start = atspi_text_get_caret_offset(
-			observation.text, &error);
-		if (error != NULL || observation.insertion_start < 0) {
-			clear_error(&error);
+		observation.insertion_start = caret;
+		if (observation.insertion_start < 0) {
 			g_object_unref(observation.text);
 			g_object_unref(observation.target);
+			g_object_unref(observation.field);
 			g_object_unref(observation.application);
 			atspi_exit();
 			g_free(pasted_text);
@@ -2126,6 +2196,7 @@ static int observe_edited_text(int argc, char **argv) {
 		clear_error(&error);
 		g_object_unref(observation.text);
 		g_object_unref(observation.target);
+		g_object_unref(observation.field);
 		g_object_unref(observation.application);
 		atspi_exit();
 		g_free(pasted_text);
@@ -2142,6 +2213,7 @@ static int observe_edited_text(int argc, char **argv) {
 		if (observation.listener != NULL) g_object_unref(observation.listener);
 		g_object_unref(observation.text);
 		g_object_unref(observation.target);
+		g_object_unref(observation.field);
 		g_object_unref(observation.application);
 		atspi_exit();
 		g_free(pasted_text);
@@ -2165,6 +2237,7 @@ static int observe_edited_text(int argc, char **argv) {
 	g_object_unref(observation.listener);
 	g_object_unref(observation.text);
 	g_object_unref(observation.target);
+	g_object_unref(observation.field);
 	g_object_unref(observation.application);
 	atspi_exit();
 	g_free(pasted_text);
