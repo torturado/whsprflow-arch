@@ -46,12 +46,13 @@ depends=(
   'systemd'
   'systemd-libs'
   'util-linux'
+  'wayland'
   'wl-clipboard'
   'wtype'
   'xdg-desktop-portal-hyprland'
   'xdg-utils'
 )
-makedepends=('asar' 'gcc' 'nodejs' 'pkgconf' 'python' 'unzip')
+makedepends=('asar' 'gcc' 'nodejs' 'pkgconf' 'python' 'unzip' 'wayland-protocols')
 optdepends=('uwsm: managed Hyprland autostart with wispr-flow --autostart')
 provides=("wispr-flow=${pkgver}")
 conflicts=('wispr-flow')
@@ -77,6 +78,7 @@ source=(
   'helper-launcher'
   'x11-input.c'
   'wayland-shortcuts.c'
+  'wayland-clipboard.c'
   'atspi-text.c'
   'wispr-flow'
   'wispr-flow-configure'
@@ -88,18 +90,19 @@ sha256sums=(
   '0d18b76d32f6c2a7cb40be3e36db8a876a8eb8ced1e2783974ad41a29ffb2450'
   '73d7d6fe120c998db75834c23c8ce7ce8390607c198b2e167a28acd7937bef22'
   'c9bd0419f77efb3b5d3a691fda04e265f740ad8dc195f0b56003cdeac92e9a34'
-  'cbe2dd440d17a6ec1ad84af085c49b01b772a8dfa853f6a947a38482e8cad6f9'
+  '9d4a1dc5b45edfbee5d4f8d854e75c235005a0f44396fe19412ed91c53e807d4'
   '378b7f6a1f8d2cf95d626052702d41d60f9866c57eeb7f5c542e1b43889a2df7'
   'df85aa4db8bd0b9e760a823abfa3705411812d3d59b8e8a5bbb6979fcf3bfb44'
-  'cda253940da0ae58d91125e81c8904917f4ffdea34f3b85ea5819132e87146ce'
+  '6c108ae4bbcb7882d1d44350b67dc6f8841064b43793265ff7640aee798d8c9d'
   '9d116fc6bd05f209e4cc2df6e615fa6d9b3af15f7a578540e2d78399919e7ae8'
   '9e7972720561d774d454f5b6a1c6bc2b8e1d77ca3a43c1e6c59777316f542778'
   'ee10fb2c12587bda09b1ab190045e169f95eca68c63ca6acab8054165144c4c2'
   '0492899ccfd953580a428b9fe8701c796d8f3fee62efe0f9e0ea6179b24503b9'
   '11e463cd183374e62cb3c89c1da135d891437f226eeb6e5f6b6fdb68fad4ac36'
   '42804b692ef81f1b2bfc01e784a8e3300b9748b2bf5395b6d71f64b2ca4144d1'
+  'ca805eb5ee715de57a9362a62c798889891c55a34f5a50e8bb2f9cf4cfcaf590'
   'a60b3d4a684fd4a0955242dd837135b3c4da5e491634d402ad5c57d0ccdb2732'
-  'ea57bf1858e4dd982a927173ca6e51ead55d81f4a7b21eb232068ce0d09bb9e0'
+  'eebc2e7a335185ff744383de3c40fa81890a02c42eb01768c8957bf3b9689bcd'
   '174df9a2dd02c3bd4a6514ed2f6d23dbf1ea28409bf7a4805fa442e914ffbe83'
   '3b65d10698a9c944c5494cfd9a5fa3f04dd7b5a02f8fce0ace9333b6f1646ba5'
   '91644155f8240b02a3f2f24cce0b4c36c6e714c77bbe97359eb2eb50bfb79f21'
@@ -110,7 +113,7 @@ prepare() {
   rm -rf -- "$srcdir/support"
   install -Dm755 assemble-app.sh "$srcdir/support/scripts/assemble-app.sh"
   install -Dm644 patch-bundle.py "$srcdir/support/scripts/patch-bundle.py"
-  install -Dm644 main.cjs platform.cjs helper.cjs media.cjs meeting-audio.cjs x11-input.c wayland-shortcuts.c atspi-text.c \
+  install -Dm644 main.cjs platform.cjs helper.cjs media.cjs meeting-audio.cjs x11-input.c wayland-shortcuts.c wayland-clipboard.c atspi-text.c \
     -t "$srcdir/support/runtime"
   install -Dm755 helper-launcher "$srcdir/support/runtime/helper-launcher"
 }

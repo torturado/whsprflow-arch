@@ -260,7 +260,8 @@ run_doctor() {
 	for tool in resources/linux-helper.cjs resources/linux-media.cjs \
 		resources/linux-meeting-audio.cjs \
 		resources/linux-helper-launcher \
-		resources/bin/linux-wayland-shortcuts resources/bin/linux-x11-input \
+		resources/bin/linux-wayland-shortcuts resources/bin/linux-wayland-clipboard \
+		resources/bin/linux-x11-input \
 		resources/bin/linux-atspi-text; do
 		if [[ -r $app_dir/$tool ]]; then
 			pass "Componente Linux presente: $tool"

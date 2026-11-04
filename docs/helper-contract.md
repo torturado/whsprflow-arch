@@ -349,15 +349,15 @@ Linux envía esos campos y conserva el `ACK` de `DictationStart`.
 | DictationStart | inicio de dictado (`sendHelperRequest)("DictationStart",{includeOffscreen`) | fire-and-forget. **En Windows dispara el sonido de inicio, el silencio de medios y el push `TextBoxInfo`** | sí | sí | impl: caso `DictationStart` emite `AppInfoUpdate` con app, bundle y URL accesible, `TextBoxInfo`, sonido si está habilitado y refresco de medios | stub (ACK) |
 | RecordingStarted | renderer confirma que el micro está activo (`sendHelperRequest)("RecordingStarted")`) | fire-and-forget | sí | sí | stub: caso `RecordingStarted` | stub |
 | DictationStop | fin (`Ue(I._W.Stopping)…sendHelperRequest)("DictationStop")`) y descarte (`currentTranscriptionTask.abort()),(0,G.sendHelperRequest)("DictationStop")`) | fire-and-forget. **En Windows: restaurar audio y sonido de fin (inferido)** | sí | sí | impl: caso `DictationStop` restaura medios y emite el sonido si está habilitado | stub |
-| PasteText | `pasteTextAndRelaunchHelperIfNeeded` (12 sitios: dictado, Polish, extensiones) | cualquier respuesta; con `propagateError`, un fallo solo se registra en el log. **La app espera además un evento `PasteOutcome`** (§3) | sí | sí | impl: caso `PasteText`; `paste()` emite `PasteOutcome` | impl :161, **sin `PasteOutcome`**. kukapu histórico: Ctrl+Shift+V en terminales Hyprland |
+| PasteText | `pasteTextAndRelaunchHelperIfNeeded` (12 sitios: dictado, Polish, extensiones) | cualquier respuesta; con `propagateError`, un fallo solo se registra en el log. **La app espera además un evento `PasteOutcome`** (§3) | sí | sí | impl: caso `PasteText`; `paste()` emite `PasteOutcome`. En Hyprland el atajo de pegar se envía con `hl.dsp.send_shortcut`; en Wayland, `success` indica si alguna app leyó el portapapeles después del atajo (§4.1, punto 3) | impl :161, **sin `PasteOutcome`**. kukapu histórico: Ctrl+Shift+V en terminales Hyprland |
 | CancelPaste | cancelar el pegado con renderizado diferido del portapapeles (`[CancelPaste] Sending CancelPaste`) | fire-and-forget | sí | sí | stub: caso `CancelPaste` (A no usa renderizado diferido) | stub |
-| SimulateKeyPress | 13 sitios: Enter tras pegar («press enter», stacked messages, anillo BLE, EnterRebind), ↑/← para mover el cursor tras pegar, Backspace (Polish en Slack), Ctrl+Z, Ctrl+A y Ctrl+Shift+Home (Polish), y reenvío desde el renderer | fire-and-forget | sí | sí | impl: caso `SimulateKeyPress` (`simulateKey()`, wtype/X11) | impl :172 (uinput/XTEST) |
+| SimulateKeyPress | 13 sitios: Enter tras pegar («press enter», stacked messages, anillo BLE, EnterRebind), ↑/← para mover el cursor tras pegar, Backspace (Polish en Slack), Ctrl+Z, Ctrl+A y Ctrl+Shift+Home (Polish), y reenvío desde el renderer | fire-and-forget | sí | sí | impl: caso `SimulateKeyPress` (`simulateKey()`: `send_shortcut` en Hyprland, wtype en otros compositores Wayland, XTest en X11) | impl :172 (uinput/XTEST) |
 | GetActiveAppInfo | 12 sitios: lista de bloqueo al iniciar y al pegar (`Deny-list start gate`, `Deny-list paste gate`), snooze de la burbuja, reuniones | `ActiveAppInfo` → `{appName:"unknown",bundleId:"",url:""}`; `windowTitle` opcional; **300 ms** | sí | sí | impl: caso `GetActiveAppInfo`; `url` viene de AT-SPI si `useAxContext` está activo y la pestaña es accesible | impl :189 (X11 `_NET_*`, KWin, extensión GNOME o AT-SPI; `url:""`) |
 | GetAppInfo | extensiones `getAppInfo`, post-onboarding (`(0,G.getAppInfo)().then(e=>{const t=e.bundleId`) | `AppInfo` → `appName`, `bundleId` y `url` | sí | sí | impl: caso `GetAppInfo`; `url` viene de AT-SPI si `useAxContext` está activo y la pestaña es accesible | impl :193 |
 | GetTextBoxInfo | extensiones `pasteText` (**si `couldNotGetTextBoxInfo\|\|!isEditable`, no se pega y se muestra la notificación de «void dictation»**), extensiones `getTextBoxInfo`, Polish (texto corto, editable) | `TextBoxInfo` → `{accessibilityIsFunctioning,couldNotGetTextBoxInfo,isEditable,contents,beforeText,afterText,selectedText}` | sí | sí | impl: AT-SPI, condicionado por `prefs.user.useAxContext` | stub (ACK → default) |
 | GetSelectedTextViaCopy | Polish/comandos sobre la selección (`getSelectedTextViaCopy)(l.Zd.Slack)`) y búsqueda por voz con la selección (`No selected text, trying to get it via copy`) | `SelectedTextViaCopy` → `{afterText,beforeText,contents,selectedText}`; request `copyMode` opcional (`"slack"`) | sí | sí | impl: selección AT-SPI de la app enfocada; sin copy-probe | impl :217 (AT-SPI `atspi_sel.rs`, sin copy-probe) |
 | SetFocusChangeDetectorState | sólo cuando una extensión se suscribe a cambios de campo (`subscribeTextBoxChange`) | fire-and-forget | sí (sólo con extensiones) | sí | ausente | impl :244 (activa la emisión de `AppInfoUpdate`) |
-| GetDeviceInfo | analítica (fabricante y modelo) tras cada (re)lanzamiento del helper | `DeviceInfo` → `{status:"pending"}`; hasta 6 sondeos y luego `error` | sí | sí | impl: caso `GetDeviceInfo` (`status:"partial"`) | stub (ACK → 6 sondeos → error) |
+| GetDeviceInfo | analítica (fabricante y modelo) tras cada (re)lanzamiento del helper | `DeviceInfo` → `{status:"pending"}`; hasta 6 sondeos y luego `error` | sí | sí | stub: caso `GetDeviceInfo` (`status:"missing"`, sin datos del equipo; el cliente deja de sondear) | stub (ACK → 6 sondeos → error) |
 | GetHardwareInfo | promo de ratón (`connectedMice`), log de dispositivos de audio; clamshell sólo en macOS | `HardwareInfo` → `{isClamshellMode:false,hasAppleFnKey:true}` | sí | sí | stub: caso `GetHardwareInfo` | stub (ACK → default `hasAppleFnKey:true`, que sólo se lee en macOS) |
 | GetMicrophoneHolders | telemetría ante `NotReadableError` del micrófono (todas las plataformas); detección de reuniones (sólo darwin/win32) | `MicrophoneHolders` → `{holders:[],deviceInUse:false,detectionMethod:"unsupported"}` | parcial (sólo telemetría) | sí | stub: caso `GetMicrophoneHolders` | stub (ACK → default) |
 | SetMicrophoneHoldersMonitor | detección automática de reuniones (`"darwin"!==process.platform&&"win32"!==process.platform\|\|null===u`) | `MicrophoneHoldersMonitorStatus` → `{subscribed:false,supported:false}` | no | ¿? | stub: caso `SetMicrophoneHoldersMonitor` | stub |
@@ -390,19 +390,20 @@ un tipo helper→app. A no implementa `StoreFocusedAppAndElement` ni
 
 | Helper | impl | stub | ausente |
 |---|---|---|---|
-| A | 19 (incluye dos parciales) | 7 | 27 |
+| A | 18 (incluye dos parciales) | 8 | 27 |
 | B | 11 | 42 (todo `ACK`) | 0 |
 | kukapu histórico (B parcheado) | 11 | 42 | 0 |
 | Windows (referencia, handler con nombre) | 37 | — | 16 sin handler con nombre (en su mayoría solo macOS, inferido) |
 
 - **A impl**: IsReady, UpdateShortcuts, CheckStaleKeys, DictationStart (parcial),
   DictationStop (parcial: medios y sonido), PasteText, SimulateKeyPress, GetActiveAppInfo,
-  GetAppInfo, GetTextBoxInfo, GetSelectedTextViaCopy, GetDeviceInfo,
+  GetAppInfo, GetTextBoxInfo, GetSelectedTextViaCopy,
   GetMicrophonePrivacyStatus, GetAccessibilityStatus, RequestAccessibilityPermission
   y HelperAppShutdown; UpdateFeatureFlags, StartAllIntervals y StopAllIntervals
   controlan el monitor de FlowFetch.
-- **A stub**: StartAccessibilityServices, RecordingStarted, CancelPaste, GetHardwareInfo,
-  GetMicrophoneHolders, SetMicrophoneHoldersMonitor y GetSystemAudioStatus.
+- **A stub**: StartAccessibilityServices, RecordingStarted, CancelPaste, GetDeviceInfo,
+  GetHardwareInfo, GetMicrophoneHolders, SetMicrophoneHoldersMonitor y
+  GetSystemAudioStatus.
 - **B impl**: IsReady, PasteText, SimulateKeyPress, GetActiveAppInfo, GetAppInfo,
   GetRunningApps, GetSelectedTextViaCopy, GetAccessibilityStatus,
   SetFocusChangeDetectorState, CheckStaleKeys y HelperAppShutdown.
@@ -621,6 +622,14 @@ tampoco las implementa (inferido, §1.5).
    - *Mecanismo*: emitir `PasteOutcome{pasteId,success,timeElapsedMs,reason?}` después
      de `PasteText` y usar `type:"SOME_ERROR_TYPES"` en `proto::error`.
    - *Esfuerzo*: S. *Riesgo*: bajo.
+   - *En A*: en Windows, `success` significa que la app destino pidió los datos
+     del portapapeles con renderizado diferido. En Wayland, `linux-wayland-clipboard`
+     toma el portapapeles con `ext-data-control-v1` y avisa de cada lectura. Las
+     lecturas inmediatas de los gestores de portapapeles terminan antes del atajo;
+     si nadie lee el portapapeles en el segundo siguiente, `success` es `false` y el
+     cliente muestra su aviso de pegado fallido. X11, los compositores sin
+     `ext-data-control-v1` y los gestores que se quedan con el portapapeles
+     (`wl-clip-persist`) no permiten confirmarlo y responden `success:true`.
 
 4. **Identidad de la app durante el dictado en B; URL del navegador (resuelta en A).**
    - *Qué se pierde en B*: `appName` y `appBundleID` quedan vacíos en cada dictado
@@ -840,7 +849,12 @@ tampoco las implementa (inferido, §1.5).
     `PasteBlocked`, `TrackAnalyticsEvent`, `HardwareInfoUpdate`).
     - *Qué se pierde*: sólo telemetría y la promo de ratón. B provoca 6 sondeos
       inútiles de `GetDeviceInfo` en cada arranque.
-    - *Esfuerzo*: S. *Riesgo*: bajo.
+    - *Decisión en A*: no se implementa, por privacidad. `GetDeviceInfo` responde
+      `{status:"missing"}`, el valor que el cliente usa en sus pruebas E2E: termina
+      el sondeo y los eventos de analítica no reciben fabricante, modelo ni
+      versión del sistema desde el helper. El registro del dispositivo de la cuenta
+      sigue usando los valores por defecto del cliente (`process.platform` y
+      `os.release()`). Los demás eventos de esta lista no se emiten.
 
 ### 4.2 Tecla Fn
 

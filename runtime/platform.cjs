@@ -9,7 +9,6 @@ const { createConnection } = require("node:net");
 const { createInterface } = require("node:readline");
 const { promisify } = require("node:util");
 const { join } = require("node:path");
-const os = require("node:os");
 const execute = promisify(execFile);
 // Must match the installed wispr-flow.desktop; see linux-main.cjs.
 const appId = "wispr-flow";
@@ -77,6 +76,9 @@ const terminalClasses = new Set([
   "dev.warp.warp",
   "foot",
   "kitty",
+  "org.gnome.console",
+  "org.gnome.ptyxis",
+  "org.kde.konsole",
   "org.wezfurlong.wezterm",
   "urxvt",
   "xterm",
@@ -138,6 +140,7 @@ function install(integration) {
   const atspiText = join(resources, "bin/linux-atspi-text");
   const waylandInput = "wtype";
   const waylandClipboard = "wl-copy";
+  const waylandClipboardSource = join(resources, "bin/linux-wayland-clipboard");
   const waylandShortcuts = join(resources, "bin/linux-wayland-shortcuts");
   let helper = null;
   let helperClosing = false;
@@ -229,6 +232,8 @@ function install(integration) {
       stopClipboardMonitor();
       return;
     }
+    // During a paste this read would count as the target app reading it.
+    if (clipboardWritesInProgress > 0) return;
     const text = readClipboardText();
     if (text !== null) observeClipboardText(text);
   }
@@ -1524,6 +1529,33 @@ function install(integration) {
       console.log(`Linux shortcuts registered: ${[...registered].join(", ")}`);
   }
 
+  // wtype uploads a keymap of its own for each chord. GTK3, XWayland clients
+  // and terminals that bind shortcuts by keycode do not apply it to that
+  // chord, and Hyprland merges its modifiers with keys the user still holds,
+  // so Ctrl+V arrives as Ctrl+Alt+V after push-to-talk. Hyprland sends the
+  // chord with the keyboard's own keymap and only the requested modifiers.
+  async function sendHyprlandShortcut(modifiers, key) {
+    const mods = modifiers
+      .map(
+        (modifier) =>
+          ({ ctrl: "CTRL", shift: "SHIFT", alt: "ALT", logo: "SUPER" })[
+            modifier
+          ],
+      )
+      .join(" ");
+    const keysym = key.length === 1 ? key.toLowerCase() : key;
+    const { stdout } = await execute(
+      "hyprctl",
+      [
+        "dispatch",
+        `hl.dsp.send_shortcut({ mods = "${mods}", key = "${keysym}" })`,
+      ],
+      { timeout: 3000 },
+    );
+    if (!stdout.startsWith("ok"))
+      throw new Error(`Hyprland could not send ${key}: ${stdout.trim()}`);
+  }
+
   async function simulateKey(payload) {
     const name =
       keyNames.get(payload.keycode) ??
@@ -1545,7 +1577,9 @@ function install(integration) {
       if (!modifier) throw new Error(`Unsupported Linux key modifier: ${flag}`);
       return modifier;
     });
-    if (process.env.WAYLAND_DISPLAY) {
+    if (process.env.HYPRLAND_INSTANCE_SIGNATURE && process.env.WAYLAND_DISPLAY) {
+      await sendHyprlandShortcut(modifiers, name);
+    } else if (process.env.WAYLAND_DISPLAY) {
       await execute(
         waylandInput,
         [
@@ -1592,6 +1626,65 @@ function install(integration) {
     }
   }
 
+  // Owns the Wayland clipboard with a paste's text and records when apps read
+  // it, as performance.now() times, and whether another client has since
+  // taken the clipboard. Rejects when the compositor offers no data-control
+  // protocol.
+  function offerWaylandClipboard(text) {
+    return new Promise((resolve, reject) => {
+      const source = { reads: [], replaced: false };
+      const { reads } = source;
+      const child = spawn(waylandClipboardSource, [], {
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error("The Wayland clipboard did not become ready"));
+      }, 1000);
+      createInterface({ input: child.stdout }).on("line", (line) => {
+        if (line === "sent") reads.push(performance.now());
+        else if (line === "ready") {
+          clearTimeout(timer);
+          resolve(source);
+        }
+      });
+      child.once("error", (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      child.once("exit", (code) => {
+        source.replaced = true;
+        clearTimeout(timer);
+        reject(new Error(`The Wayland clipboard exited with code ${code}`));
+      });
+      child.stdin.on("error", () => {});
+      child.stdin.end(text);
+    });
+  }
+
+  // A paste that reaches its target reads the clipboard, as with delayed
+  // rendering on Windows. Clipboard managers read a new selection at once, so
+  // the chord waits until those reads stop and only later ones count.
+  async function settleClipboardReads({ reads }) {
+    for (let checks = 0; checks < 10; checks++) {
+      const count = reads.length;
+      await pause(30);
+      if (reads.length === count) return;
+    }
+  }
+
+  // A manager that takes over the clipboard (wl-clip-persist) serves the
+  // paste itself, so the paste can no longer be confirmed either way.
+  async function clipboardReadSince(source, since) {
+    const deadline = performance.now() + 1000;
+    while (!source.reads.some((time) => time >= since)) {
+      if (source.replaced) return true;
+      if (performance.now() >= deadline) return false;
+      await pause(10);
+    }
+    return true;
+  }
+
   async function paste(payload) {
     const start = performance.now();
     stopEditedTextObservation();
@@ -1618,26 +1711,35 @@ function install(integration) {
         text: payload.text,
         ...(payload.htmlText ? { html: payload.htmlText } : {}),
       });
+      let clipboardSource = null;
+      let chordSent = 0;
       if (process.env.WAYLAND_DISPLAY) {
         // A background Wayland client cannot claim wl_data_device's selection
-        // without an input serial. wl-copy uses the compositor's data-control
-        // protocol, so the real clipboard is ready before the paste keystroke.
-        copyWaylandText(payload.text);
+        // without an input serial. The data-control protocol needs none, so
+        // the real clipboard is ready before the paste keystroke.
+        try {
+          clipboardSource = await offerWaylandClipboard(payload.text);
+          await settleClipboardReads(clipboardSource);
+        } catch (error) {
+          console.error(`${error.message}; pasting without confirmation`);
+          copyWaylandText(payload.text);
+        }
         beginEditedTextObservation(editObserver);
-        await execute(
-          waylandInput,
-          [
-            "-M",
-            "ctrl",
-            ...(terminal ? ["-M", "shift"] : []),
-            "-k",
-            "v",
-            ...(terminal ? ["-m", "shift"] : []),
-            "-m",
-            "ctrl",
-          ],
-          { timeout: 3000 },
-        );
+        const modifiers = terminal ? ["ctrl", "shift"] : ["ctrl"];
+        chordSent = performance.now();
+        if (process.env.HYPRLAND_INSTANCE_SIGNATURE)
+          await sendHyprlandShortcut(modifiers, "v");
+        else
+          await execute(
+            waylandInput,
+            [
+              ...modifiers.flatMap((modifier) => ["-M", modifier]),
+              "-k",
+              "v",
+              ...[...modifiers].reverse().flatMap((modifier) => ["-m", modifier]),
+            ],
+            { timeout: 3000 },
+          );
       } else {
         beginEditedTextObservation(editObserver);
         await executeX11Input(
@@ -1646,12 +1748,21 @@ function install(integration) {
           { timeout: 3000 },
         );
       }
+      // X11, compositors without data-control and clipboard managers that take
+      // over the clipboard cannot confirm the paste.
+      const reached =
+        clipboardSource === null ||
+        (await clipboardReadSince(clipboardSource, chordSent));
       event("PasteOutcome", {
         pasteId: payload.pasteId,
-        success: true,
+        success: reached,
+        ...(reached
+          ? {}
+          : { reason: "No application read the clipboard after the paste" }),
         timeElapsedMs: performance.now() - start,
       });
-      armEditedTextObservation(editObserver);
+      if (reached) armEditedTextObservation(editObserver);
+      else stopEditedTextObservation(editObserver);
       if (!process.env.WAYLAND_DISPLAY) {
         await pause(400);
         if (clipboard.readText() === payload.text) clipboard.write(previous);
@@ -1711,12 +1822,9 @@ function install(integration) {
           isClamshellMode: false,
         });
       case "GetDeviceInfo":
-        return response("DeviceInfo", {
-          status: "partial",
-          osName: "Linux",
-          osVersion: os.release(),
-          model: os.machine(),
-        });
+        // The client only uses this for analytics and stops polling on
+        // "missing", so no hardware or OS details leave the machine from here.
+        return response("DeviceInfo", { status: "missing" });
       case "GetActiveAppInfo":
       case "GetAppInfo": {
         const info = await activeApp();
