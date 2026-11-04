@@ -781,6 +781,76 @@ static AtspiText *find_focused_text(AtspiAccessible *application,
 		require_selection, password_focused, target_accessible);
 }
 
+/*
+ * Chromium and Electron join the accessibility bus when asked to
+ * (ACCESSIBILITY_ENABLED=1 or org.a11y.Status.IsEnabled), but expose web
+ * content only when started with --force-renderer-accessibility or while Orca
+ * runs. Returns TRUE only when every window answers that it holds no web
+ * document; an error or timeout leaves the cause unknown.
+ */
+static gboolean chromium_lacks_web_content(AtspiAccessible *application) {
+	GError *error = NULL;
+	gchar *toolkit = atspi_accessible_get_toolkit_name(application, &error);
+	gboolean chromium = error == NULL && g_strcmp0(toolkit, "Chromium") == 0;
+	clear_error(&error);
+	g_free(toolkit);
+	if (!chromium) return FALSE;
+	gint windows = atspi_accessible_get_child_count(application, &error);
+	if (error != NULL || windows <= 0) {
+		clear_error(&error);
+		return FALSE;
+	}
+	if (windows > 128) windows = 128;
+
+	AtspiStateSet *any_state = atspi_state_set_new(NULL);
+	GArray *roles = g_array_new(FALSE, FALSE, sizeof(gint));
+	gint document_role = ATSPI_ROLE_DOCUMENT_WEB;
+	g_array_append_val(roles, document_role);
+	AtspiMatchRule *rule = atspi_match_rule_new(any_state,
+		ATSPI_Collection_MATCH_NONE, NULL, ATSPI_Collection_MATCH_NONE,
+		roles, ATSPI_Collection_MATCH_ANY, NULL, ATSPI_Collection_MATCH_NONE,
+		FALSE);
+	g_array_free(roles, TRUE);
+	g_object_unref(any_state);
+
+	gboolean lacks = TRUE;
+	for (gint index = 0; index < windows && lacks; index++) {
+		AtspiAccessible *window =
+			atspi_accessible_get_child_at_index(application, index, &error);
+		if (error != NULL || window == NULL) {
+			clear_error(&error);
+			lacks = FALSE;
+			break;
+		}
+		AtspiCollection *collection = atspi_accessible_get_collection_iface(window);
+		GArray *matches = NULL;
+		if (collection != NULL) {
+			atspi_set_timeout(COLLECTION_TIMEOUT_MS, COLLECTION_TIMEOUT_MS);
+			matches = atspi_collection_get_matches(collection, rule,
+				ATSPI_Collection_SORT_ORDER_CANONICAL, 1, TRUE, &error);
+			atspi_set_timeout(CALL_TIMEOUT_MS, CALL_TIMEOUT_MS);
+			g_object_unref(collection);
+		}
+		if (collection == NULL || error != NULL || matches == NULL ||
+			matches->len > 0) lacks = FALSE;
+		clear_error(&error);
+		if (matches != NULL) {
+			for (guint match = 0; match < matches->len; match++)
+				g_object_unref(g_array_index(matches, AtspiAccessible *, match));
+			g_array_free(matches, TRUE);
+		}
+		g_object_unref(window);
+	}
+	g_object_unref(rule);
+	return lacks;
+}
+
+/* Why no focused field could be read, when the cause is a setup the user can fix. */
+static const gchar *unavailable_reason(AtspiAccessible *application) {
+	if (application == NULL) return "application";
+	return chromium_lacks_web_content(application) ? "web-content" : NULL;
+}
+
 static gchar *read_text(AtspiText *text, gint start, gint end, GError **error) {
 	if (start < 0 || end < start) return g_strdup("");
 	gchar *value = atspi_text_get_text(text, start, end, error);
@@ -821,7 +891,15 @@ static void print_json_string(const gchar *value) {
 	putchar('"');
 }
 
-static void print_context(gboolean functioning, const TextData *data) {
+static void print_unavailable_reason(const gchar *reason, guint pid) {
+	if (reason == NULL) return;
+	fputs(",\"unavailableReason\":", stdout);
+	print_json_string(reason);
+	if (pid != 0) printf(",\"processId\":%u", pid);
+}
+
+static void print_context(gboolean functioning, const TextData *data,
+		const gchar *reason, guint pid) {
 	printf("{\"accessibilityIsFunctioning\":%s,\"couldNotGetTextBoxInfo\":%s,"
 		"\"isEditable\":%s,\"contents\":",
 		functioning ? "true" : "false", data == NULL ? "true" : "false",
@@ -833,6 +911,7 @@ static void print_context(gboolean functioning, const TextData *data) {
 	print_json_string(data == NULL ? "" : data->after);
 	fputs(",\"selectedText\":", stdout);
 	print_json_string(data == NULL ? "" : data->selected);
+	print_unavailable_reason(reason, pid);
 	fputs("}\n", stdout);
 }
 
@@ -1083,10 +1162,12 @@ static void free_ide_context(IdeContext *context) {
 	g_free(context);
 }
 
-static void print_selection(const gchar *selected) {
+static void print_selection(const gchar *selected, const gchar *reason,
+		guint pid) {
 	fputs("{\"afterText\":\"\",\"beforeText\":\"\",\"contents\":\"\","
 		"\"selectedText\":", stdout);
 	print_json_string(selected == NULL ? "" : selected);
+	print_unavailable_reason(reason, pid);
 	fputs("}\n", stdout);
 }
 
@@ -1752,9 +1833,28 @@ static gint event_text_length(AtspiEvent *event) {
 	return event->detail2;
 }
 
+/* Reports why the observer learns nothing, without the field's text. */
+static void print_observation_status(const gchar *type, const gchar *reason,
+		guint pid) {
+	fputs("{\"type\":", stdout);
+	print_json_string(type);
+	fputs(",\"reason\":", stdout);
+	print_json_string(reason);
+	if (pid != 0) printf(",\"processId\":%u", pid);
+	fputs("}\n", stdout);
+	fflush(stdout);
+}
+
 static gboolean finish_edit_observation(EditObservation *observation,
 		gboolean emit_update) {
 	if (observation->finished) return G_SOURCE_REMOVE;
+	if (emit_update && observation->armed && !observation->paste_observed)
+		print_observation_status("finished", "paste-not-observed",
+			observation->pid);
+	else if (emit_update && observation->armed && observation->changed &&
+		observation->replacement_ambiguous)
+		print_observation_status("finished", "ambiguous-edit",
+			observation->pid);
 	if (emit_update && observation->armed && observation->paste_observed &&
 		observation->changed && !observation->replacement_ambiguous) {
 		gchar *edited_text = read_observed_span(observation);
@@ -1911,7 +2011,7 @@ static gboolean edit_observation_tick(gpointer user_data) {
 		return finish_edit_observation(observation, TRUE);
 	if (observation->armed && !observation->paste_observed &&
 		observation->arm_deadline != 0 && now >= observation->arm_deadline)
-		return finish_edit_observation(observation, FALSE);
+		return finish_edit_observation(observation, TRUE);
 	if (!observation_target_focused(observation))
 		return finish_edit_observation(observation, TRUE);
 	if (observation->armed && observation->changed &&
@@ -1952,6 +2052,7 @@ static int observe_edited_text(int argc, char **argv) {
 	}
 	atspi_set_timeout(CALL_TIMEOUT_MS, CALL_TIMEOUT_MS);
 	if (atspi_init() != 0) {
+		print_observation_status("unavailable", "bus", observation.pid);
 		g_free(pasted_text);
 		return 0;
 	}
@@ -1960,6 +2061,8 @@ static int observe_edited_text(int argc, char **argv) {
 		find_application(desktop, observation.pid);
 	if (desktop != NULL) g_object_unref(desktop);
 	if (observation.application == NULL) {
+		print_observation_status("unavailable", unavailable_reason(NULL),
+			observation.pid);
 		atspi_exit();
 		g_free(pasted_text);
 		return 0;
@@ -1968,6 +2071,11 @@ static int observe_edited_text(int argc, char **argv) {
 	observation.text = find_focused_text(observation.application, TRUE, FALSE,
 		&password_focused, &observation.target);
 	GError *error = NULL;
+	if (observation.text == NULL && !password_focused) {
+		const gchar *reason = unavailable_reason(observation.application);
+		if (reason != NULL)
+			print_observation_status("unavailable", reason, observation.pid);
+	}
 	if (observation.text == NULL || observation.target == NULL ||
 		password_focused || !observation_target_focused(&observation)) {
 		if (observation.text != NULL) g_object_unref(observation.text);
@@ -2072,15 +2180,15 @@ int main(int argc, char **argv) {
 		return observe_edited_text(argc, argv);
 	if (argc < 2 || (strcmp(argv[1], "context") != 0 &&
 		strcmp(argv[1], "selection") != 0)) {
-		print_context(FALSE, NULL);
+		print_context(FALSE, NULL, NULL, 0);
 		return 0;
 	}
 	const gboolean selection_only = strcmp(argv[1], "selection") == 0;
 	if (argc >= 3) g_setenv("WISPR_FLOW_FOCUSED_PID", argv[2], TRUE);
 	guint pid = focused_pid();
 	if (pid == 0) {
-		if (selection_only) print_selection("");
-		else print_context(FALSE, NULL);
+		if (selection_only) print_selection("", NULL, 0);
+		else print_context(FALSE, NULL, NULL, 0);
 		return 0;
 	}
 
@@ -2092,8 +2200,8 @@ int main(int argc, char **argv) {
 	g_setenv("ATSPI_NO_CACHE", "1", TRUE);
 	atspi_set_timeout(CALL_TIMEOUT_MS, CALL_TIMEOUT_MS);
 	if (atspi_init() != 0) {
-		if (selection_only) print_selection("");
-		else print_context(FALSE, NULL);
+		if (selection_only) print_selection("", "bus", pid);
+		else print_context(FALSE, NULL, "bus", pid);
 		return 0;
 	}
 	AtspiAccessible *desktop = atspi_get_desktop(0);
@@ -2101,8 +2209,8 @@ int main(int argc, char **argv) {
 	if (desktop != NULL) g_object_unref(desktop);
 	if (application == NULL) {
 		atspi_exit();
-		if (selection_only) print_selection("");
-		else print_context(FALSE, NULL);
+		if (selection_only) print_selection("", unavailable_reason(NULL), pid);
+		else print_context(FALSE, NULL, unavailable_reason(NULL), pid);
 		return 0;
 	}
 
@@ -2111,9 +2219,12 @@ int main(int argc, char **argv) {
 		selection_only, &password_focused, NULL);
 	TextData *data = text == NULL || password_focused ? NULL : read_context(text, selection_only);
 	if (text != NULL) g_object_unref(text);
+	const gchar *reason = text == NULL && !password_focused
+		? unavailable_reason(application) : NULL;
 	gboolean same_application = focused_pid() == pid;
-	if (selection_only) print_selection(same_application && data != NULL ? data->selected : "");
-	else print_context(TRUE, same_application ? data : NULL);
+	if (selection_only) print_selection(
+		same_application && data != NULL ? data->selected : "", reason, pid);
+	else print_context(TRUE, same_application ? data : NULL, reason, pid);
 	free_text_data(data);
 	g_object_unref(application);
 	atspi_exit();
