@@ -763,10 +763,12 @@ function install(integration) {
 
     const args = [mode];
     if (isHyprland) args.push(String(processId));
+    // Leaves room for the helper's 200 ms focused-field search in long
+    // Chromium pages; the app waits up to 3 s for these replies.
     const { stdout } = await execute(atspiText, args, {
       encoding: "utf8",
       maxBuffer: 256 * 1024,
-      timeout: 150,
+      timeout: 300,
       killSignal: "SIGKILL",
     });
     const value = JSON.parse(stdout);
