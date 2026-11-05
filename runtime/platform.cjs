@@ -146,12 +146,6 @@ function install(integration) {
   let helper = null;
   let helperClosing = false;
   let portal = null;
-  let flowFetchEnabled = false;
-  let helperIntervalsRunning = false;
-  let clipboardPoll = null;
-  let clipboardHasBaseline = false;
-  let lastClipboardText = null;
-  let clipboardWritesInProgress = 0;
   let editObservation = null;
   let shuttingDown = false;
   let shortcutsReady = false;
@@ -181,11 +175,6 @@ function install(integration) {
   };
   const event = (name, payload) =>
     send({ type: "event", name, body: { payload } });
-  const shouldRunClipboardMonitor = () =>
-    flowFetchEnabled &&
-    helperIntervalsRunning &&
-    !shuttingDown &&
-    helper?.connected === true;
   const shouldObserveEditedText = () => {
     const prefs = integration.getState().prefs?.user;
     return prefs?.useAxContext === true && prefs?.shouldAutoLearnWords === true;
@@ -224,77 +213,6 @@ function install(integration) {
       }
     }
     console.error(`AT-SPI: ${name} ${accessibilityIssues[reason]}`);
-  }
-  function readClipboardText() {
-    try {
-      return clipboard.readText();
-    } catch {
-      return null;
-    }
-  }
-  function clipboardUrl(text) {
-    if (
-      (!text.startsWith("http://") && !text.startsWith("https://")) ||
-      /[\r\n]/.test(text)
-    )
-      return null;
-    try {
-      const url = new URL(text);
-      if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-      return text;
-    } catch {
-      return null;
-    }
-  }
-  function observeClipboardText(text) {
-    if (!clipboardHasBaseline) {
-      lastClipboardText = text;
-      clipboardHasBaseline = true;
-      return;
-    }
-    if (text === lastClipboardText) return;
-    lastClipboardText = text;
-    if (clipboardWritesInProgress > 0 || !text) return;
-    const url = clipboardUrl(text);
-    if (url) event("ClipboardChanged", { text: url });
-  }
-  function seedClipboardBaseline() {
-    const text = readClipboardText();
-    clipboardHasBaseline = text !== null;
-    lastClipboardText = text;
-  }
-  function pollClipboard() {
-    if (!shouldRunClipboardMonitor()) {
-      stopClipboardMonitor();
-      return;
-    }
-    // During a paste this read would count as the target app reading it.
-    if (clipboardWritesInProgress > 0) return;
-    const text = readClipboardText();
-    if (text !== null) observeClipboardText(text);
-  }
-  function startClipboardMonitor() {
-    if (!shouldRunClipboardMonitor()) return;
-    if (clipboardPoll) return;
-    seedClipboardBaseline();
-    clipboardPoll = setInterval(pollClipboard, 250);
-    clipboardPoll.unref?.();
-  }
-  function stopClipboardMonitor() {
-    if (clipboardPoll) clearInterval(clipboardPoll);
-    clipboardPoll = null;
-    clipboardHasBaseline = false;
-    lastClipboardText = null;
-  }
-  function refreshClipboardMonitor() {
-    if (shouldRunClipboardMonitor()) startClipboardMonitor();
-    else stopClipboardMonitor();
-  }
-  function resetClipboardMonitorForHelper(child) {
-    if (helper !== child) return;
-    flowFetchEnabled = false;
-    helperIntervalsRunning = false;
-    stopClipboardMonitor();
   }
   let mediaProcess = null;
   let mediaBuffer = "";
@@ -391,7 +309,6 @@ function install(integration) {
     dictationShortcutWindow = false;
     stopContextualStateMonitor();
     releasePressedKeys();
-    stopClipboardMonitor();
     stopEditedTextObservation();
     shutdownMediaService();
     void stopX11Watcher();
@@ -1739,9 +1656,6 @@ function install(integration) {
       rtf: clipboard.readRTF(),
       image: clipboard.readImage(),
     };
-    // Polling during paste would mistake the app's temporary text, or the
-    // clipboard restore, for a user copy.
-    clipboardWritesInProgress += 1;
     let editObserver = null;
     try {
       const target = await activeApp();
@@ -1821,11 +1735,6 @@ function install(integration) {
         timeElapsedMs: performance.now() - start,
       });
       throw error;
-    } finally {
-      const currentText = readClipboardText();
-      clipboardHasBaseline = currentText !== null;
-      lastClipboardText = currentText;
-      clipboardWritesInProgress -= 1;
     }
   }
 
@@ -1852,8 +1761,6 @@ function install(integration) {
       case "RequestAccessibilityPermission":
         await registerShortcuts();
         return { ACK: true };
-      case "GetTapState":
-        return response("TapState", { tapEnabled: shortcutsReady });
       case "GetMicrophonePrivacyStatus": {
         const status = systemPreferences.getMediaAccessStatus("microphone");
         return response("MicrophonePrivacyStatus", {
@@ -1901,17 +1808,8 @@ function install(integration) {
         await registerShortcuts();
         return { ACK: true };
       case "StartAllIntervals":
-        helperIntervalsRunning = true;
-        refreshClipboardMonitor();
-        return { ACK: true };
       case "StopAllIntervals":
-        helperIntervalsRunning = false;
-        refreshClipboardMonitor();
-        return { ACK: true };
       case "UpdateFeatureFlags":
-        flowFetchEnabled = payload?.featureFlags?.["flow-fetch"]?.enabled === true;
-        refreshClipboardMonitor();
-        return { ACK: true };
       case "StartAccessibilityServices":
       case "AudioCodecChanged":
       case "CancelPaste":
@@ -1977,7 +1875,6 @@ function install(integration) {
           holders: [],
         });
       case "HelperAppShutdown":
-        helperIntervalsRunning = false;
         helperClosing = true;
         dictationShortcutWindow = false;
         stopContextualStateMonitor();
@@ -1986,7 +1883,6 @@ function install(integration) {
         registerShortcuts().catch((error) =>
           console.error(`Linux shortcut refresh failed: ${error.message}`),
         );
-        stopClipboardMonitor();
         stopEditedTextObservation();
         stopMediaForDictation();
         setTimeout(() => send({ type: "shutdown" }), 50);
@@ -1999,9 +1895,6 @@ function install(integration) {
   app.on("wispr-linux-helper-created", (child) => {
     helper = child;
     helperClosing = false;
-    flowFetchEnabled = false;
-    helperIntervalsRunning = false;
-    stopClipboardMonitor();
     monitorContextualState();
     keyIndex = 0;
     pressed.clear();
@@ -2027,7 +1920,6 @@ function install(integration) {
     child.once("close", () => {
       stopMediaForDictation();
       stopEditedTextObservation();
-      resetClipboardMonitorForHelper(child);
       if (helper === child) {
         helper = null;
         helperClosing = true;
@@ -2042,7 +1934,6 @@ function install(integration) {
       }
     });
     child.once("disconnect", () => {
-      resetClipboardMonitorForHelper(child);
       if (helper !== child) return;
       helperClosing = true;
       dictationShortcutWindow = false;
