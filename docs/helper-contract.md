@@ -1,10 +1,11 @@
 # Contrato IPC app ↔ helper nativo (Wispr Flow 1.6.1264)
 
 Las filas `UpdateFeatureFlags`, `StartAllIntervals`/`StopAllIntervals`,
-`ClipboardChanged`, `GetActiveAppInfo`, `GetAppInfo`, `DictationStart`,
-`AppInfoUpdate` y `UpdateEditedText` se revalidaron contra Wispr Flow 1.6.1297
-el 29 de octubre de 2026. El resto del inventario mantiene la referencia
-indicada en cada sección.
+`GetActiveAppInfo`, `GetAppInfo`, `DictationStart`, `AppInfoUpdate` y
+`UpdateEditedText` se revalidaron contra Wispr Flow 1.6.1297 el 29 de octubre
+de 2026. Wispr Flow 1.6.1376 eliminó `ClipboardChanged` y el flag `flow-fetch`
+de su esquema, por lo que el helper ya no emite ese evento. El resto del
+inventario mantiene la referencia indicada en cada sección.
 
 Inventario del contrato entre el proceso principal de Electron de Wispr Flow
 1.6.1264 y su helper nativo (en Windows, `Release/Wispr Flow Helper.exe`, .NET),
@@ -341,9 +342,9 @@ Linux envía esos campos y conserva el `ACK` de `DictationStart`.
 |---|---|---|---|---|---|---|
 | IsReady | `checkIfHelperServiceIsReady` en el arranque (1 s y luego 10 s); keepalive cada 2 s de silencio | `ACK` (+`HelperLaunchTiming`, `TapState` opcionales) → `{ready:false}`; sin respuestas durante 15 s, relanzamiento | sí | sí | impl: `handle()`, caso `IsReady` | impl :147 |
 | UpdateShortcuts | 7 sitios: cambios de atajos, arranque (`sendHelperRequest)("UpdateShortcuts")`) | fire-and-forget | sí | sí | impl: `configureShortcuts()` registra atajos portal/Hyprland/X11 | stub (ACK; B captura todas las teclas por evdev/XInput2 y no lo necesita) |
-| UpdateFeatureFlags | `updateHelperFeatureFlags` (arranque y cambio de flags) | fire-and-forget | sí | sí | impl: `handle()` activa FlowFetch solo si `payload.featureFlags["flow-fetch"].enabled === true`; inicia el sondeo si los intervalos están activos | stub |
+| UpdateFeatureFlags | `updateHelperFeatureFlags` (arranque y cambio de flags) | fire-and-forget | sí | sí | stub (ACK) | stub |
 | StartAccessibilityServices | arranque y login (`ei.RA.helper.ready?((0,bi.sendHelperRequest)("StartAccessibilityServices")`) | fire-and-forget | sí | sí | stub: caso `StartAccessibilityServices` | stub :238 |
-| StartAllIntervals / StopAllIntervals | `startHelperIntervalsRequest` / `stopHelperIntervalsRequest` (estado activo o suspendido del sistema) | `ACK` → `false`; 10 s | sí | sí | impl: la transición a activo crea un timer y toma el portapapeles actual como baseline; un inicio duplicado no crea otro timer. Stop limpia el timer y el baseline | stub (ACK) |
+| StartAllIntervals / StopAllIntervals | `startHelperIntervalsRequest` / `stopHelperIntervalsRequest` (estado activo o suspendido del sistema) | `ACK` → `false`; 10 s | sí | sí | stub (ACK) | stub (ACK) |
 | HelperAppShutdown | `sendHelperShutdownRequest` (salida) | `ACK` | sí | sí | impl: caso `HelperAppShutdown` | impl :279 |
 | CheckStaleKeys | servicio de teclado: limpieza de teclas «pegadas» (`CheckStaleKeys:{payload:{keycodes:e}}},500)`) | `StaleKeysResponse`; 500 ms; si falla, se conservan las teclas | sí | sí | impl: caso `CheckStaleKeys` (set `pressed`) | impl :260 (EVIOCGKEY/QueryKeymap) |
 | DictationStart | inicio de dictado (`sendHelperRequest)("DictationStart",{includeOffscreen`) | fire-and-forget. **En Windows dispara el sonido de inicio, el silencio de medios y el push `TextBoxInfo`** | sí | sí | impl: caso `DictationStart` emite `AppInfoUpdate` con app, bundle y URL accesible, `TextBoxInfo`, sonido si está habilitado y refresco de medios | stub (ACK) |
@@ -381,9 +382,8 @@ Linux envía esos campos y conserva el `ACK` de `DictationStart`.
 | BleStartPairing / BleSetPairedDevice | anillo BLE (flag `ble-mic-ring`) | `ACK` → `false`; 35 s / 3 s | sí, si hay flag | no | ausente | stub (**el ACK se lee como «emparejado iniciado»**) |
 | DisableGranolaVoiceTyping | conflicto con la tecla Fn de Granola (`xs.tD?await…`) | — | no | no | ausente | stub |
 
-Fuera del inventario de 53 peticiones de la app, `handle()` todavía tiene el caso
-`GetTapState`, que no existe en el esquema, y un ACK para `AudioCodecChanged`, que es
-un tipo helper→app. A no implementa `StoreFocusedAppAndElement` ni
+Fuera del inventario de 53 peticiones de la app, `handle()` todavía tiene un ACK
+para `AudioCodecChanged`, que es un tipo helper→app. A no implementa `StoreFocusedAppAndElement` ni
 `FocusStoredAppAndElement`; la app 1.6.1264 nunca envía esas peticiones.
 
 ### 2.1 Recuento app→helper (53 tipos)
@@ -399,9 +399,9 @@ un tipo helper→app. A no implementa `StoreFocusedAppAndElement` ni
   DictationStop (parcial: medios y sonido), PasteText, SimulateKeyPress, GetActiveAppInfo,
   GetAppInfo, GetTextBoxInfo, GetSelectedTextViaCopy,
   GetMicrophonePrivacyStatus, GetAccessibilityStatus, RequestAccessibilityPermission
-  y HelperAppShutdown; UpdateFeatureFlags, StartAllIntervals y StopAllIntervals
-  controlan el monitor de FlowFetch.
-- **A stub**: StartAccessibilityServices, RecordingStarted, CancelPaste, GetDeviceInfo,
+  y HelperAppShutdown.
+- **A stub**: UpdateFeatureFlags, StartAllIntervals, StopAllIntervals,
+  StartAccessibilityServices, RecordingStarted, CancelPaste, GetDeviceInfo,
   GetHardwareInfo, GetMicrophoneHolders, SetMicrophoneHoldersMonitor y
   GetSystemAudioStatus.
 - **B impl**: IsReady, PasteText, SimulateKeyPress, GetActiveAppInfo, GetAppInfo,
@@ -470,7 +470,7 @@ Windows tiene un `Send<Tipo>Request` explícito (**sí**), sólo el tipo en su m
 | 22 | AudioInterruptionEvent | Hub `handleNativeAudioInterruption` (recuperar el micro al perder el dispositivo) | modelo | ausente | ausente | ausente |
 | 23 | FocusModeBlocked | Notificación «You’re in a Flow state — Blocking X» | modelo | ausente | ausente | ausente |
 | 24–27 | BLEAudioData, BLEControl, BLEConnectionState, BlePairResult | Anillo BLE: audio, control, conexión y emparejado | no / modelo | ausente | ausente | ausente |
-| 28 | ClipboardChanged | El handler `ClipboardChanged` entrega `payload.text` al consumidor FlowFetch; este requiere su flag oficial y conserva sus filtros de privacidad | modelo | impl: sondeo de texto cada 250 ms mientras `flow-fetch` y los intervalos estén activos; emite el texto URL original por fd 3. La prueba comprueba el frame y el `HelperAPIResponse` ACK con el mismo UUID | ausente | ausente |
+| 28 | ClipboardChanged | El handler `ClipboardChanged` entrega `payload.text` al consumidor FlowFetch; este requiere su flag oficial y conserva sus filtros de privacidad | modelo | eliminado: 1.6.1376 ya no acepta el tipo en su esquema | ausente | ausente |
 | 29–30 | MeetingSpeakerChange, MeetingSpeakerSourceReport | Hablantes en la reunión (notetaker) | sí | ausente | ausente | ausente |
 | 31 | AccessibilityWalkTelemetry | Métricas de recorridos AX | modelo | ausente | ausente | ausente |
 | 32–35 | GoogleMeetAudioDeviceChanged, GoogleMeetMicrophoneMuteChanged, ZoomMeetingAudioChanged, TeamsMeetingAudioChanged | Estado del micro y de los dispositivos en la reunión | modelo/sí | ausente | ausente | ausente |
@@ -484,22 +484,11 @@ Windows tiene un `Send<Tipo>Request` explícito (**sí**), sólo el tipo en su m
 | 44–46 | NativeCallSnapshotCompleted, NativeDropWitnessReport, HolderClickObserved | Llamadas nativas (reuniones) | sí/modelo/sí | ausente | ausente | ausente |
 | 47–48 | FnFallbackEvent, FnListenerReport | Tecla Fn de Apple (macOS) | modelo | ausente | ausente | ausente |
 
-La prueba Xvfb valida el ciclo de vida y el pegado propio; la ejecución Sway
-privada valida una copia externa sin foco. En ambas se correlaciona el frame
-`ClipboardChanged` de fd 3 con el `HelperAPIResponse` ACK del handler original.
-Las solicitudes de control del helper se envían por el framing real para probar
-las puertas locales; no se modifica la cuenta ni el flag del servidor. El perfil
-anónimo no inicializó el consumidor FlowFetch por ese flag, así que la prueba no
-afirma que haya creado una fila `Links` ni que haya sincronizado datos cloud. El
-Sway privado no ofrece XDG Desktop Portal: la prueba Wayland cubre el
-portapapeles sin foco, mientras que el registro real de atajos se comprueba por
-separado en X11.
-
 ### 3.1 Recuento helper→app (48 tipos)
 
 | Helper | impl | emulado en el main | ausente |
 |---|---|---|---|
-| A | 9 (KeypressEvent, AppInfoUpdate, TextBoxInfo al recibir DictationStart, PasteOutcome, los dos sonidos cuando están habilitados, IsMediaPlayingUpdate, ClipboardChanged y UpdateEditedText) | 0 | 39 |
+| A | 8 (KeypressEvent, AppInfoUpdate, TextBoxInfo al recibir DictationStart, PasteOutcome, los dos sonidos cuando están habilitados, IsMediaPlayingUpdate y UpdateEditedText) | 0 | 40 |
 | B | 2 (KeypressEvent, AppInfoUpdate condicionado) | 0 | 46 |
 | kukapu histórico | 2 (de B) | 2 sonidos en 1.6.957; **0 en 1.6.1264** | 46 |
 | Windows (referencia) | 26 con emisor explícito | — | — |
