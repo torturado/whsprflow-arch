@@ -115,8 +115,8 @@ PATCHES = [
         # Electron reports a zero screen cursor on this Wayland backend. Read
         # Hyprland's cursor position at display cadence for the alpha hit test.
         "status-alpha-catch-rect-poll",
-        rf'(\(\$=\(0,{ID}\.Bi\)\(e)(\)\))',
-        r'\1,void 0,16\2',
+        rf'(({ID})&&!\2\.isDestroyed\(\)&&\({ID}=\(0,{ID}\.Bi\)\(\2)(\)\))',
+        r'\1,void 0,16\3',
     ),
     Patch(
         # Hovering the meeting pill maps a translucent outline of where the
