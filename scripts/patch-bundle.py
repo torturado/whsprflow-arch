@@ -105,10 +105,12 @@ PATCHES = [
     ),
     Patch(
         # Wayland ignores client positioning, so the Linux layer needs the
-        # status overlay and the bounds the app computed for it.
+        # status overlay and the bounds the app computed for it. The anchor
+        # ends with the statement that creates the window, not with whatever
+        # statement Wispr places after it.
         "status-window-created-event",
         rf"(({ID})={ID}\({ID}\),({ID})=new {ID}\.BrowserWindow\(\{{\.\.\.\2,show:!1,[^;]*?"
-        rf'title:"Flow Status Indicator"[^;]*?\}}\);let {ID};)',
+        rf'title:"Flow Status Indicator"[^;]*?\}}\);)',
         rf'\1{ELECTRON_APP}.emit("wispr-linux-status-window-created",\3,\2);',
     ),
     Patch(
