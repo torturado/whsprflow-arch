@@ -65,9 +65,10 @@ jobs:
           version="$(sed -n "s/^WISPR_VERSION='\(.*\)'$/\1/p" sources.env)"
           tag="v$version-$(sed -n 's/^pkgrel=//p' packaging/aur/PKGBUILD)"
           publish="$changed"
-          if [[ $changed != true ]] \
-              && ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            printf 'The release %s is missing; it will be published again.\n' "$tag"
+          # A draft left by an interrupted publication counts as missing.
+          if [[ $changed != true ]] && [[ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
+              --json isDraft --jq .isDraft 2>/dev/null)" != false ]]; then
+            printf 'The release %s is missing or unpublished; it will be published again.\n' "$tag"
             publish=true
           fi
           {
@@ -188,6 +189,8 @@ jobs:
           assets=("$archive" /tmp/whsprflow-arch/PKGBUILD /tmp/whsprflow-arch/.SRCINFO)
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${assets[@]}" --clobber
+            # An interrupted `gh release create` leaves a draft behind.
+            gh release edit "$tag" --draft=false
           else
             gh release create "$tag" --target "$(git rev-parse HEAD)" \
               --title "Wispr Flow $version" --notes-file /tmp/release-notes.md "${assets[@]}"
