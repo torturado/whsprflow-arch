@@ -131,6 +131,46 @@ PATCHES = [
         r'\1\3||"linux"===process.platform&&Boolean(process.env.WAYLAND_DISPLAY)'
         r'&&!process.argv.includes("--ozone-platform=x11")\4',
     ),
+    Patch(
+        # Notetaker silence auto-end only counts speech. An in-person meeting
+        # (a calendar event without a conference link, Wispr's own
+        # "in_person" rule) has no remote party, so speech means the
+        # microphone; the system monitor would otherwise reset the silence
+        # timer with whatever the user plays, such as song lyrics. The session
+        # also remembers whether any counted speech was ever transcribed.
+        "notetaker-silence-counts-meeting-speech",
+        rf"(tickSilence\(({ID}),({ID})\)\{{)",
+        r"\1{const whsprflowMicFinalAt=\2.micClient.lastFinalTimestamp(),"
+        r"whsprflowFinal=null===\2.knownMeetingPlatform&&\2.calendarRowResolved&&!\2.calendarHadConferenceUrl"
+        r"?null!==whsprflowMicFinalAt&&whsprflowMicFinalAt>(\2.silenceLastTickAt??\2.startedAt)"
+        r":\3.finalThisTick;"
+        r"\2.whsprflowSpeechSeen=!0===\2.whsprflowSpeechSeen||whsprflowFinal;"
+        r"\3={...\3,finalThisTick:whsprflowFinal}}",
+    ),
+    Patch(
+        # Wispr arms the silence auto-end only after the first transcribed
+        # speech, so a session that stays silent from its start, such as an
+        # auto-started class where nobody talks, records until its length
+        # cap. Arm it after the same 10 minutes of silence either way; the
+        # "Is the meeting still going?" prompt still lets the user keep it.
+        "notetaker-silence-auto-end-without-speech",
+        rf"(blockReason:{ID},finalThisTick:{ID}\.finalThisTick,hadAnyFinal:)null!==this\.lastAnyFinalAt\({ID}\)(\}}\))",
+        r"\1!0\2",
+    ),
+    Patch(
+        # A silence auto-end in a session where nobody ever spoke discards the
+        # recording instead of saving and processing silence.
+        "notetaker-silence-discards-speechless-meeting",
+        rf'(finalizeSilenceStop\(({ID})\)\{{.{{0,600}}?)(this\.noteAutoStop\("silence",)',
+        r"\1\2.whsprflowDiscardSilent=!0!==\2.whsprflowSpeechSeen,\3",
+    ),
+    Patch(
+        # Treat it as an empty session at close, so Wispr's own discard path
+        # deletes the meeting and its audio, unless the user wrote notes.
+        "notetaker-speechless-meeting-is-empty",
+        rf"(recordingCloseFacts\(({ID})\)\{{.{{0,500}}?isEmpty:)",
+        r"\1!0===\2.whsprflowDiscardSilent||",
+    ),
 ]
 
 HUB_PRELOAD_PATCHES = [

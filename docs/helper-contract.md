@@ -863,6 +863,15 @@ tampoco las implementa (inferido, §1.5).
      integración con el chat de consentimiento no están implementados. `GetMicrophoneHolders`
      y `SetMicrophoneHoldersMonitor` siguen informando que no hay soporte. El flujo
      manual conserva las pantallas y el texto de consentimiento de Notetaker de Wispr.
+   - *Fin por silencio*: el bundle principal arma el aviso de silencio de Wispr
+     («¿La reunión sigue en curso?», 30 s) tras 10 minutos sin habla transcrita
+     también cuando la sesión no ha tenido habla desde su inicio; Wispr solo lo
+     armaba después de la primera transcripción. Si nadie habló en toda la sesión,
+     el cierre la trata como vacía y la descarta por la ruta de Wispr, salvo que
+     tenga notas. En una sesión presencial según la regla `in_person` de Wispr
+     (evento de calendario resuelto, sin enlace de conferencia ni plataforma
+     conocida) solo cuentan las transcripciones del micrófono. Depende de la
+     preferencia `notetakerAutoEndEnabled`.
    - *Requisitos*: `pactl`, `parec` y una salida predeterminada con fuente monitor
      disponible (PipeWire-Pulse o PulseAudio). Si el monitor no existe o no produce
      PCM, la captura falla en vez de entregar una pista vacía.
