@@ -166,10 +166,15 @@ PATCHES = [
     ),
     Patch(
         # Treat it as an empty session at close, so Wispr's own discard path
-        # deletes the meeting and its audio, unless the user wrote notes.
+        # deletes the meeting and its audio, unless the user wrote notes. A
+        # final accepted after the last silence tick, including one drained
+        # during the stop, stays flagged in the tick window because a stopping
+        # session no longer ticks, so that speech still keeps the session.
         "notetaker-speechless-meeting-is-empty",
         rf"(recordingCloseFacts\(({ID})\)\{{.{{0,500}}?isEmpty:)",
-        r"\1!0===\2.whsprflowDiscardSilent||",
+        r"\1!0===\2.whsprflowDiscardSilent&&!\2.watchdogs.mic.finalsInTickWindow"
+        r"&&!(\2.watchdogs.system.finalsInTickWindow&&!(null===\2.knownMeetingPlatform&&\2.calendarRowResolved"
+        r"&&!\2.calendarHadConferenceUrl))||",
     ),
 ]
 

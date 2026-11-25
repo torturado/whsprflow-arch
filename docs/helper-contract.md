@@ -868,7 +868,7 @@ tampoco las implementa (inferido, §1.5).
      también cuando la sesión no ha tenido habla desde su inicio; Wispr solo lo
      armaba después de la primera transcripción. Si nadie habló en toda la sesión,
      el cierre la trata como vacía y la descarta por la ruta de Wispr, salvo que
-     tenga notas. En una sesión presencial según la regla `in_person` de Wispr
+     tenga notas o que llegue una transcripción antes de cerrarse. En una sesión presencial según la regla `in_person` de Wispr
      (evento de calendario resuelto, sin enlace de conferencia ni plataforma
      conocida) solo cuentan las transcripciones del micrófono. Depende de la
      preferencia `notetakerAutoEndEnabled`.
