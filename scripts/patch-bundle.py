@@ -24,6 +24,9 @@ from typing import NamedTuple
 ID = r"[\w$]+"
 ELECTRON_APP = 'require("electron").app'
 USER_DATA = f'{ELECTRON_APP}.getPath("userData")'
+# Linux-only preference: with "Show Flow Bar at all times" off, also hide the
+# Flow Bar while dictating.
+HIDE_WHILE_DICTATING = "whsprflowHideFlowBarWhileDictating"
 
 
 class Patch(NamedTuple):
@@ -176,6 +179,13 @@ PATCHES = [
         r"&&!(\2.watchdogs.system.finalsInTickWindow&&!(null===\2.knownMeetingPlatform&&\2.calendarRowResolved"
         r"&&!\2.calendarHadConferenceUrl))||",
     ),
+    Patch(
+        # Loading prefs keeps only the keys of the defaults, so the setting
+        # that hides the Flow Bar during dictation needs a default to persist.
+        "flow-bar-hidden-while-dictating-default",
+        r"(hideFlowBarPermanently:!1,)",
+        rf"\1{HIDE_WHILE_DICTATING}:!1,",
+    ),
 ]
 
 HUB_PRELOAD_PATCHES = [
@@ -267,6 +277,43 @@ HUB_BUNDLE_PATCHES = [
         r"navigator\.mediaDevices\.getDisplayMedia\(\{audio:!0,video:!1\}\)",
         '(window.electron.platform.supportsLinuxMeetingSystemAudio?window.__whsprflowLinuxMeetingAudioStream():navigator.mediaDevices.getDisplayMedia({audio:!0,video:!1}))',
         expected=2,
+    ),
+    Patch(
+        # Settings > System: below "Show Flow Bar at all times", and only while
+        # it is off, offer to keep the bar hidden during dictation as well. The
+        # page's shared switch handler rejects keys outside Wispr's list, so
+        # the switch saves through the page's own prefs updater, the nearest
+        # one destructured before the launch-at-login switch.
+        "flow-bar-hidden-while-dictating-setting",
+        rf'(\{{prefs:({ID}),updateUserPrefs:({ID})\}}=(?:(?!updateUserPrefs:).){{0,10000}}?'
+        rf'\{{type:"switch",label:{ID}\("settings_system_launch_at_login"\),checked:\2\.user\.openAtLogin,[^{{}}]*\}},'
+        rf'\{{type:"switch",id:"showFlowBar",.{{0,600}}?coachmark:\{{[^{{}}]*\}}\}},)',
+        rf'\1...!0===\2.user.hideFlowBarPermanently?[{{type:"switch",id:"{HIDE_WHILE_DICTATING}",'
+        r'label:"Hide while dictating",'
+        r'description:"Keep the Flow Bar hidden while you dictate too. It still shows errors and meetings.",'
+        rf'checked:!0===\2.user.{HIDE_WHILE_DICTATING},'
+        rf'onSwitchChange:e=>\3({{{HIDE_WHILE_DICTATING}:e}})}}]:[],',
+    ),
+]
+
+STATUS_BUNDLE_PATCHES = [
+    Patch(
+        # The bar animates and hit-tests from its effective state, so hiding
+        # it there keeps dictation, sounds and the shortcuts running with the
+        # bar faded out and clicks passing through. Errors and the meeting
+        # pill stay visible: the pill carries the meeting controls and the
+        # "Meeting still going?" prompt. The prefs are the nearest ones
+        # destructured before the bar's state.
+        "flow-bar-hidden-while-dictating",
+        rf"(\{{prefs:({ID}),updateUserPrefs:{ID}\}}=(?:(?!updateUserPrefs:).){{0,8000}}?"
+        rf"effectiveIndicatorState:({ID})\}}=\(0,{ID}\.useMemo\)\(\(\)=>)"
+        rf"({ID}\(\{{indicatorState:{ID},meetingPhase:{ID}\}}\))(,\[{ID},{ID})(\]\))"
+        rf"((?:(?!useMemo).){{0,800}}?\3===({ID})\.fw\.HIDDEN\))",
+        rf"\1(whsprflowBar=>!0===\2.user.hideFlowBarPermanently&&!0===\2.user.{HIDE_WHILE_DICTATING}"
+        r"&&!whsprflowBar.isMeetingCollapsed&&!whsprflowBar.showMeetingChrome"
+        r"&&whsprflowBar.effectiveIndicatorState!==\8.fw.ERROR"
+        r"?{...whsprflowBar,effectiveIndicatorState:\8.fw.HIDDEN}:whsprflowBar)(\4)"
+        rf"\5,\2.user.hideFlowBarPermanently,\2.user.{HIDE_WHILE_DICTATING}\6\7",
     ),
 ]
 
@@ -485,7 +532,12 @@ def patch_application(bundle, app_dir):
     patched_files = {bundle: patched_bundle}
     preload = app_dir / ".webpack/renderer/hub/preload.js"
     hub = app_dir / ".webpack/renderer/hub/index.js"
-    for path, patches in ((preload, HUB_PRELOAD_PATCHES), (hub, HUB_BUNDLE_PATCHES)):
+    status = app_dir / ".webpack/renderer/status/index.js"
+    for path, patches in (
+        (preload, HUB_PRELOAD_PATCHES),
+        (hub, HUB_BUNDLE_PATCHES),
+        (status, STATUS_BUNDLE_PATCHES),
+    ):
         if not path.is_file():
             errors.append(f"patch input '{path}': file is missing")
             continue
