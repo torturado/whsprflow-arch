@@ -281,17 +281,18 @@ HUB_BUNDLE_PATCHES = [
     Patch(
         # Settings > System: below "Show Flow Bar at all times", and only while
         # it is off, offer to keep the bar hidden during dictation as well. The
-        # launch-at-login switch before it names the prefs and the generic
-        # switch handler.
+        # page's shared switch handler rejects keys outside Wispr's list, so
+        # the switch saves through the page's own prefs updater, the nearest
+        # one destructured before the launch-at-login switch.
         "flow-bar-hidden-while-dictating-setting",
-        rf'(\{{type:"switch",label:{ID}\("settings_system_launch_at_login"\),checked:({ID})\.user\.openAtLogin,'
-        rf'onSwitchChange:({ID})=>({ID})\(\3,"openAtLogin"\)\}},'
+        rf'(\{{prefs:({ID}),updateUserPrefs:({ID})\}}=(?:(?!updateUserPrefs:).){{0,10000}}?'
+        rf'\{{type:"switch",label:{ID}\("settings_system_launch_at_login"\),checked:\2\.user\.openAtLogin,[^{{}}]*\}},'
         rf'\{{type:"switch",id:"showFlowBar",.{{0,600}}?coachmark:\{{[^{{}}]*\}}\}},)',
         rf'\1...!0===\2.user.hideFlowBarPermanently?[{{type:"switch",id:"{HIDE_WHILE_DICTATING}",'
         r'label:"Hide while dictating",'
         r'description:"Keep the Flow Bar hidden while you dictate too. It still shows errors and meetings.",'
         rf'checked:!0===\2.user.{HIDE_WHILE_DICTATING},'
-        rf'onSwitchChange:e=>\4(e,"{HIDE_WHILE_DICTATING}")}}]:[],',
+        rf'onSwitchChange:e=>\3({{{HIDE_WHILE_DICTATING}:e}})}}]:[],',
     ),
 ]
 
