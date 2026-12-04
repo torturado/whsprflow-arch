@@ -196,7 +196,9 @@ HUB_PRELOAD_PATCHES = [
     ),
     Patch(
         "linux-meeting-audio-preload-api",
-        rf"(supportsNativeAccessibilityGuidance:[^,}}]*\}}\(\)\}},)(paths:\{{appSupportDir:{ID},logDir:{ID}\}})",
+        # Insert after the platform object closes, so platform flags Wispr adds
+        # at its end do not move the anchor.
+        rf"(\}},)(paths:\{{appSupportDir:{ID},logDir:{ID}\}})",
         r'\1meetingAudio:(()=>{const {ipcRenderer}=require("electron");return {start:sessionId=>ipcRenderer.invoke("whsprflow:meeting-audio:start",sessionId),stop:sessionId=>ipcRenderer.invoke("whsprflow:meeting-audio:stop",sessionId),subscribe:(sessionId,onChunk,onError)=>{if("function"!==typeof onChunk||"function"!==typeof onError)throw new TypeError("Meeting audio listeners are required");const chunkListener=(_event,id,sequence,bytes)=>{if(id!==sessionId)return;try{onChunk(bytes);ipcRenderer.send("whsprflow:meeting-audio:ack",id,sequence)}catch(error){ipcRenderer.send("whsprflow:meeting-audio:fail",id,sequence,String(error?.message??error))}},errorListener=(_event,id,message)=>{if(id===sessionId)try{onError(String(message))}catch{}};ipcRenderer.on("whsprflow:meeting-audio:chunk",chunkListener),ipcRenderer.on("whsprflow:meeting-audio:error",errorListener);return()=>{ipcRenderer.removeListener("whsprflow:meeting-audio:chunk",chunkListener),ipcRenderer.removeListener("whsprflow:meeting-audio:error",errorListener)}}}})(),\2',
     ),
 ]
