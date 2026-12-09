@@ -2,7 +2,7 @@
 # Contributor: Albert Alvarez Estelles <114157589+kukapu@users.noreply.github.com>
 
 pkgname=whsprflow-arch
-pkgver=1.6.1710
+pkgver=1.6.1757
 pkgrel=1
 pkgdesc='Unofficial Wispr Flow desktop client for Arch Linux and Hyprland, without input-group access'
 arch=('x86_64')
@@ -87,11 +87,11 @@ source=(
 )
 noextract=("${_nupkg}" "${_electron_zip}")
 sha256sums=(
-  '24d5e1d90be7070774eb58e7d4ca112d178bf2747901d94b17359ed57b339122'
+  'f8247e762a74ebd6df6332203855450d1a6abe431aec76eed46044153df23999'
   'da1b962020a5a76330ebfca23ddedc4e27f7a1c369fdcff668a8a211792fcf55'
   'c9bd0419f77efb3b5d3a691fda04e265f740ad8dc195f0b56003cdeac92e9a34'
-  '9d4a1dc5b45edfbee5d4f8d854e75c235005a0f44396fe19412ed91c53e807d4'
-  'e22e25b15ee0a419cec9d58ac47c422389470012b31c2092e32a3120a1bc5247'
+  'cdc20bab2fb2ba1a66e4b45761b9aeacae71f89b28ec031a4d8bce59b59156af'
+  'cce2fa414eb98d40060012fd7d18ea95d17854084ea8dd384eeddf6c8efb268e'
   'df85aa4db8bd0b9e760a823abfa3705411812d3d59b8e8a5bbb6979fcf3bfb44'
   '0c624efd2bbdfcd47c9d2bfaf4a15df942eaad6739f6ef8604350725d07b90f3'
   '9d116fc6bd05f209e4cc2df6e615fa6d9b3af15f7a578540e2d78399919e7ae8'
@@ -102,7 +102,7 @@ sha256sums=(
   '42804b692ef81f1b2bfc01e784a8e3300b9748b2bf5395b6d71f64b2ca4144d1'
   'ca805eb5ee715de57a9362a62c798889891c55a34f5a50e8bb2f9cf4cfcaf590'
   '3ea59149fb84da92173995854bdfbeba882f595efba972c91e5eac982b2d1890'
-  '2b9ee51d0ed4e624c9f0c0a2abcb3bf3e6a699efa72fcdd2c8afcc61658a1bb4'
+  '653bfd022791b17421a3f2fb00843b80414720534689becaa59682f8311167a7'
   '174df9a2dd02c3bd4a6514ed2f6d23dbf1ea28409bf7a4805fa442e914ffbe83'
   '3b65d10698a9c944c5494cfd9a5fa3f04dd7b5a02f8fce0ace9333b6f1646ba5'
   '91644155f8240b02a3f2f24cce0b4c36c6e714c77bbe97359eb2eb50bfb79f21'
@@ -138,7 +138,7 @@ check() {
   [[ $(< "$srcdir/runtime/version") == "$_electron_version" ]]
   cmp -s "$srcdir/${_sqlite}" \
     "$srcdir/runtime/resources/app.asar.unpacked/.webpack/main/native_modules/build/Release/node_sqlite3.node"
-  /usr/bin/asar list "$app_asar" | grep -qx '/linux-main.cjs'
+  grep -qx '/linux-main.cjs' < <(/usr/bin/asar list "$app_asar")
   /usr/bin/asar extract-file "$app_asar" package.json
   [[ $(node -p 'require("./package.json").main') == linux-main.cjs ]]
 

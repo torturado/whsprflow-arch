@@ -123,7 +123,7 @@ done
 
 unzip -tq "$nupkg" >/dev/null || die 'El NUPKG no es un ZIP valido.'
 unzip -tq "$electron_zip" >/dev/null || die 'El artefacto de Electron no es un ZIP valido.'
-file "$sqlite_bin" | grep -q 'ELF 64-bit.*x86-64' \
+grep -q 'ELF 64-bit.*x86-64' < <(file "$sqlite_bin") \
 	|| die 'El modulo SQLite no es un ELF Linux x86_64.'
 
 work_dir="$(mktemp -d "$output_parent/.assemble-app.XXXXXX")"

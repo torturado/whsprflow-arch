@@ -38,23 +38,25 @@ class Patch(NamedTuple):
 
 PATCHES = [
     Patch(
-        # The macOS "move to Applications" check returns early only on
-        # Windows; on Linux it would show a blocking dialog about a bundle
-        # path that never exists. Its shape, not its log text, is the anchor,
-        # so a reworded message cannot let the check through unpatched.
-        "skip-macos-install-location-check",
-        rf"(=(?:async)?\(\)=>\{{if\(){ID}\.H8(\)return!1;const {ID}={ID}\.app\.getAppPath\(\)[,;])",
-        r'\1"darwin"!==process.platform\2',
+        # Wispr's own Linux code paths, behind the platform module's isLinux
+        # flag, need Wispr's native Linux helper and resources, which the
+        # Windows package does not ship. This package brings its own Linux
+        # layer (runtime/), so the flag stays false and Linux takes the code
+        # paths the patches below adapt.
+        "package-linux-layer-replaces-native-paths",
+        rf'(const {ID}="darwin"===process\.platform,{ID}="win32"===process\.platform,{ID}=)"linux"===process\.platform',
+        r"\1!1",
     ),
     Patch(
         # The Hub is transparent only on macOS, where vibrancy paints it.
+        # Its options nest one level of braces before show.
         "opaque-hub-window",
-        rf'(title:"Flow Hub",[^{{}}]*?show:!1,)transparent:{ID}\.tD,',
+        rf'(title:"Flow Hub",(?:[^{{}}]|\{{[^{{}}]*\}})*?show:!1,)transparent:{ID}\.tD,',
         r'\1transparent:!1,backgroundColor:"#ffffff",',
     ),
     Patch(
         "focusable-hub-window",
-        r'(title:"Flow Hub",.{0,700}?\}),focusable:!1\}',
+        r'(title:"Flow Hub",.{0,700}?\}),focusable:[^,{}]+\}',
         r"\1,focusable:!0}",
     ),
     Patch(
@@ -79,15 +81,14 @@ PATCHES = [
     Patch(
         "app-support-in-user-data",
         rf'(=)\({ID}\?{ID}\(\)\.join\({ID}\(\)\.homedir\(\),"AppData","Roaming","Wispr Flow","session\.json"\):'
-        rf'{ID}\(\)\.join\({ID}\(\)\.homedir\(\),"Library","Application Support","Wispr Flow","session\.json"\),'
-        rf'{ID}\?{ID}\(\)\.join\(process\.env\.APPDATA\|\|"","Wispr Flow"\):'
-        rf'{ID}\(\)\.join\({ID}\(\)\.homedir\(\),"Library","Application Support","Wispr Flow"\)\)',
+        rf'{ID}\(\)\.join\({ID}\?{ID}:{ID},"session\.json"\),'
+        rf'{ID}\?{ID}\(\)\.join\(process\.env\.APPDATA\|\|"","Wispr Flow"\):{ID}\?{ID}:{ID}\)',
         rf"\1{USER_DATA}",
     ),
     Patch(
         "linux-helper-path",
-        rf"(=\(\)=>)({ID}\.tD\?{ID}\.ty\.isHelperProcessRunningManually\?)",
-        r'\1"linux"===process.platform?require("path").join(process.resourcesPath,"linux-helper-launcher"):\2',
+        rf"(=\(\)=>\{{)(if\({ID}\.tD\)\{{if\({ID}\.ty\.isHelperProcessRunningManually\))",
+        r'\1if("linux"===process.platform)return require("path").join(process.resourcesPath,"linux-helper-launcher");\2',
     ),
     Patch(
         # The Linux helper forwards requests to the main process over an IPC
@@ -102,7 +103,7 @@ PATCHES = [
         # Login callbacks arrive in argv on Linux, as on Windows, not via
         # macOS open-url. Covers a cold start and a second instance.
         "linux-deeplink-argv",
-        rf'({ID}\.H8)(\)\{{const {ID}={ID}\((?:process\.argv|{ID})\.find\({ID}=>{ID}\.startsWith\("wispr-flow:"\))',
+        rf'({ID}\.H8)(\|\|{ID}\.ig\)\{{const {ID}={ID}\((?:process\.argv|{ID})\.find\({ID}=>{ID}\.startsWith\("wispr-flow:"\))',
         r'\1||"linux"===process.platform\2',
         expected=2,
     ),
@@ -120,7 +121,7 @@ PATCHES = [
         # Electron reports a zero screen cursor on this Wayland backend. Read
         # Hyprland's cursor position at display cadence for the alpha hit test.
         "status-alpha-catch-rect-poll",
-        rf'(({ID})&&!\2\.isDestroyed\(\)&&\({ID}=\(0,{ID}\.Bi\)\(\2)(\)\))',
+        rf'(({ID})&&!\2\.isDestroyed\(\)&&\({ID}\.ig\?{ID}\(\):{ID}=\(0,{ID}\.Bi\)\(\2)(\)\))',
         r'\1,void 0,16\3',
     ),
     Patch(
