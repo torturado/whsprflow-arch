@@ -1,5 +1,19 @@
 # Wispr Flow en Arch Linux / Hyprland
 
+> [!IMPORTANT]
+> **Proyecto archivado.** Wispr publica su propia version de Wispr Flow para
+> Linux (AppImage firmado, en vista previa), con integracion para Hyprland y
+> Omarchy. Este repositorio ya no se mantiene ni publica releases. Para
+> instalar la version oficial:
+>
+> ```bash
+> curl -fsSL https://dl.wisprflow.com/linux-preview/install.sh | bash
+> ```
+>
+> Si tienes instalada esta version, quitala antes con `./uninstall.sh` (sin
+> `--purge`: la version oficial usa el mismo `~/.config/Wispr Flow/`, asi que
+> conservas la sesion, las preferencias y el historial).
+
 Este proyecto construye **Wispr Flow** para Linux a partir del paquete oficial de
 Windows. No es una reimplementacion de Whisper ni usa Wine: conserva el cliente
 Electron, el login, la cuenta y los servicios cloud de Wispr, y sustituye solo la
@@ -38,8 +52,8 @@ El repositorio no redistribuye el cliente propietario. Tanto `install.sh` como
 el PKGBUILD lo descargan del CDN oficial de Wispr y exigen su SHA-256, fijado en
 `sources.env`. Las releases tampoco lo contienen.
 
-Wispr no publica ni soporta oficialmente una version Linux. El resultado es un
-port comunitario y puede romperse con una futura actualizacion del servicio.
+El resultado es un port comunitario, independiente de la version Linux oficial
+de Wispr, y puede romperse con una futura actualizacion del servicio.
 
 ## Compatibilidad y progreso
 
