@@ -60,7 +60,7 @@ helper_pids() {
 	local pid
 	while read -r pid; do
 		[[ -n $pid && -r /proc/$pid/cmdline ]] || continue
-		tr '\0' ' ' < "/proc/$pid/cmdline" | grep -qF -- "$helper_script" && printf '%s\n' "$pid"
+		[[ $(tr '\0' ' ' < "/proc/$pid/cmdline") == *"$helper_script"* ]] && printf '%s\n' "$pid"
 	done < <(exact_pids "$electron_bin")
 }
 
@@ -337,9 +337,10 @@ run_doctor() {
 				fail "Falta $tool; el pegado en Wayland no funcionara"
 			fi
 		done
-		if gdbus introspect --session --dest org.freedesktop.portal.Desktop \
-				--object-path /org/freedesktop/portal/desktop 2>/dev/null \
-				| grep -q 'interface org.freedesktop.portal.GlobalShortcuts'; then
+		if grep -q 'interface org.freedesktop.portal.GlobalShortcuts' < <(
+				gdbus introspect --session --dest org.freedesktop.portal.Desktop \
+					--object-path /org/freedesktop/portal/desktop 2>/dev/null
+			); then
 			pass 'Portal GlobalShortcuts disponible'
 		else
 			fail 'Falta el portal GlobalShortcuts (xdg-desktop-portal-hyprland)'
