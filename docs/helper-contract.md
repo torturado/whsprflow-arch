@@ -271,7 +271,12 @@ else:
 
 Puertas de plataforma en el main: `tD` = macOS y `H8` = Windows. Evidencia:
 `platform:d.H8?"windows":d.tD?"macos":"unknown"` y `r.tD?"Command":"Control"`. En Linux ambas son falsas y muchas ramas, como
-`"darwin"!==t&&"win32"!==t` → `return null`, ni siquiera envían la petición. La
+`"darwin"!==t&&"win32"!==t` → `return null`, ni siquiera envían la petición.
+Desde 1.6.1757 el módulo de plataforma exporta también `ig` = Linux, que activa las
+rutas Linux propias de Wispr (helper nativo en Rust, reglas de Hyprland, bandeja). El
+paquete de Windows no incluye ese helper ni sus recursos, así que el parche
+`package-linux-layer-replaces-native-paths` deja `ig` en falso y Linux sigue las
+ramas descritas aquí. La
 columna «¿Linux?» de §2 refleja esas puertas en el bundle **sin parchear**. Los
 parches `mac-gates.sh` y `linux-renderer-treat-as-windows.sh` del port fijado para la
 versión histórica de kukapu pueden cambiar algunas puertas (inferido); este fork
